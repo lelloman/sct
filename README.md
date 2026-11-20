@@ -140,3 +140,20 @@ and [Vite development/build setup](https://vite.dev/guide/).
 
 Lifecycle migration and sibling-library checkout instructions are in
 [Step 02](docs/step-02-lifecycle.md). The migration remains on its isolated branch.
+
+## Container image
+
+`Dockerfile` builds the server and web UI into one image; build stages always run
+natively and cross-compile a static musl binary, so an arm64 image builds on x86
+without emulation:
+
+```sh
+docker build --platform linux/arm64 -t sct:arm64 .
+tests/docker/image-smoke.sh sct:arm64 linux/arm64   # needs QEMU binfmt on x86
+```
+
+The image runs as UID/GID 10001, serves `/app/web`, reads `SCT_CONFIG`
+(`/etc/sct/config.toml` by default) and listens on `0.0.0.0:8080`; its health check
+is `/health/ready`. Pushes to `master` publish
+`registry.homelab:5000/sct:<short-sha>-arm64` (and `latest-arm64`) through
+`.forgejo/workflows/publish.yml` after the smoke test passes.
