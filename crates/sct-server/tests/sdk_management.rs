@@ -177,6 +177,7 @@ async fn standalone_sdk_manages_accounts_capacity_grants_jobs_and_verified_check
                 min_versions: 1.try_into().unwrap(),
                 max_versions: 5.try_into().unwrap(),
                 allow_relaxed: false,
+                max_superseded_days: RetentionDays::MAX,
             },
         )
         .await

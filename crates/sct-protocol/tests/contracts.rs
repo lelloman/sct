@@ -42,7 +42,9 @@ fn shared_wire_fixtures_round_trip_or_reject() {
     for case in fixtures["valid"].as_array().unwrap() {
         let output = decode(case["schema"].as_str().unwrap(), case["data"].clone())
             .unwrap_or_else(|error| panic!("{}: {error}", case["name"]));
-        assert_eq!(output, case["data"], "{}", case["name"]);
+        // Older encodings decode to the explicit canonical form when one is given.
+        let expected = case.get("canonical").unwrap_or(&case["data"]);
+        assert_eq!(&output, expected, "{}", case["name"]);
     }
     for case in fixtures["invalid"].as_array().unwrap() {
         assert!(
@@ -150,7 +152,7 @@ fn destructive_policy_apply_requires_explicit_acknowledgement() {
     assert!(request.validate().is_err());
     assert_eq!(
         serde_json::to_value(RetentionPolicy::default()).unwrap(),
-        json!({"mode":"strict","keep_versions":1})
+        json!({"mode":"strict","keep_versions":1,"min_superseded_days":0})
     );
 }
 

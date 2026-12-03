@@ -67,7 +67,11 @@ test("M1: provision roots and enforce grants, namespace and policy boundaries", 
       },
     },
     quota_bytes: 5000,
-    default_policy: { mode: "strict", keep_versions: 1 },
+    default_policy: {
+      mode: "strict",
+      keep_versions: 1,
+      min_superseded_days: 0,
+    },
     allocations: [{ pool_id: "pool", retained_capacity_bytes: 5000 }],
   };
   const created = await api<RootInspection>(
@@ -172,7 +176,7 @@ test("M1: provision roots and enforce grants, namespace and policy boundaries", 
     scope: { kind: "entry", root_id: root.id, entry_id: renamed.body.id },
     expected_revision: policy.body.revision,
     expected_scope_revision: renamed.body.revision,
-    policy: { mode: "strict", keep_versions: 3 },
+    policy: { mode: "strict", keep_versions: 3, min_superseded_days: 0 },
     versioning: "independent_files",
   };
   expect(

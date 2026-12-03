@@ -90,6 +90,7 @@ async fn policy_previews_page_hidden_history_respect_overrides_and_expire() {
             policy: RetentionPolicy {
                 mode: RetentionMode::Strict,
                 keep_versions: 4.try_into().unwrap(),
+                min_superseded_days: RetentionDays::default(),
             },
             versioning: VersioningMode::AtomicDirectory,
         },
@@ -160,6 +161,7 @@ async fn policy_previews_page_hidden_history_respect_overrides_and_expire() {
         policy: RetentionPolicy {
             mode: RetentionMode::Strict,
             keep_versions: 2.try_into().unwrap(),
+            min_superseded_days: RetentionDays::default(),
         },
     };
     let initial = w
@@ -218,6 +220,7 @@ async fn policy_previews_page_hidden_history_respect_overrides_and_expire() {
             policy: RetentionPolicy {
                 mode: RetentionMode::Relaxed,
                 keep_versions: 4.try_into().unwrap(),
+                min_superseded_days: RetentionDays::default(),
             },
         },
     )
@@ -318,10 +321,13 @@ async fn policy_previews_page_hidden_history_respect_overrides_and_expire() {
     w.set_policy_constraints(
         &a,
         &r.id,
-        &w.inspect_root(&a, &r.id).await.unwrap().revision,
-        1.try_into().unwrap(),
-        100.try_into().unwrap(),
-        false,
+        &PolicyConstraintsRequest {
+            expected_revision: w.inspect_root(&a, &r.id).await.unwrap().revision,
+            min_versions: 1.try_into().unwrap(),
+            max_versions: 100.try_into().unwrap(),
+            allow_relaxed: false,
+            max_superseded_days: RetentionDays::MAX,
+        },
     )
     .await
     .unwrap();

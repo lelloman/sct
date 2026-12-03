@@ -203,8 +203,8 @@ token!(
 );
 
 macro_rules! integer {
-    ($name:ident, $min:expr, $max:expr) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    ($name:ident, $min:expr, $max:expr $(, $derive:ident)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize $(, $derive)*)]
         #[serde(try_from = "u64", into = "u64")]
         #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
         #[cfg_attr(feature = "codegen", schemars(extend("minimum" = $min, "maximum" = $max)))]
@@ -238,6 +238,14 @@ integer!(PageSize, 1, 1000);
 integer!(VersionCount, 1, 1_000_000);
 integer!(Milliseconds, 1, 86_400_000);
 integer!(BytesPerSecond, 1, MAX_SAFE_INTEGER);
+// Retention time floor in whole 86 400-second days; 0 disables the floor.
+integer!(RetentionDays, 0, 36_500, Default);
+impl RetentionDays {
+    pub const MAX: Self = Self(36_500);
+    pub fn max_value() -> Self {
+        Self::MAX
+    }
+}
 
 token!(
     ArchiveCollectionId,

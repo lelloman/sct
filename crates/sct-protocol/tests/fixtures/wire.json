@@ -26,11 +26,25 @@
       "data": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     {
-      "name": "default keep-one policy",
+      "name": "policy without a retention floor (pre-floor clients)",
       "schema": "RetentionPolicy",
       "data": {
         "mode": "strict",
         "keep_versions": 1
+      },
+      "canonical": {
+        "mode": "strict",
+        "keep_versions": 1,
+        "min_superseded_days": 0
+      }
+    },
+    {
+      "name": "policy with a thirty-day retention floor",
+      "schema": "RetentionPolicy",
+      "data": {
+        "mode": "relaxed",
+        "keep_versions": 2,
+        "min_superseded_days": 30
       }
     },
     {
@@ -489,6 +503,42 @@
       "name": "download is not physical verification",
       "schema": "ArchiveCopyHealth",
       "data": "downloaded"
+    },
+    {
+      "name": "retention floor above 100 years",
+      "schema": "RetentionPolicy",
+      "data": {
+        "mode": "strict",
+        "keep_versions": 1,
+        "min_superseded_days": 36501
+      }
+    },
+    {
+      "name": "negative retention floor",
+      "schema": "RetentionPolicy",
+      "data": {
+        "mode": "strict",
+        "keep_versions": 1,
+        "min_superseded_days": -1
+      }
+    },
+    {
+      "name": "fractional retention floor",
+      "schema": "RetentionPolicy",
+      "data": {
+        "mode": "strict",
+        "keep_versions": 1,
+        "min_superseded_days": 1.5
+      }
+    },
+    {
+      "name": "string retention floor",
+      "schema": "RetentionPolicy",
+      "data": {
+        "mode": "strict",
+        "keep_versions": 1,
+        "min_superseded_days": "30"
+      }
     }
   ]
 }

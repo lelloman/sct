@@ -87,6 +87,7 @@ async fn policy_jobs_resume_forward_recheck_authority_and_wait_for_pinned_cleanu
             policy: RetentionPolicy {
                 mode: RetentionMode::Strict,
                 keep_versions: 1.try_into().unwrap(),
+                min_superseded_days: RetentionDays::default(),
             },
         },
     )
@@ -256,6 +257,7 @@ async fn policy_jobs_resume_forward_recheck_authority_and_wait_for_pinned_cleanu
             policy: RetentionPolicy {
                 mode: RetentionMode::Strict,
                 keep_versions: 5.try_into().unwrap(),
+                min_superseded_days: RetentionDays::default(),
             },
         },
     )

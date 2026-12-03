@@ -210,6 +210,7 @@ pub async fn run(client: &Client, root: &RootId, directory: &Path) {
                     policy: RetentionPolicy {
                         mode: RetentionMode::Strict,
                         keep_versions: 1.try_into().unwrap(),
+                        min_superseded_days: RetentionDays::default(),
                     },
                 },
             },

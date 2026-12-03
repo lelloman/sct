@@ -132,6 +132,7 @@ async fn cross_policy_moves_require_preview_and_preserve_subtree_identity_on_rec
                 policy: RetentionPolicy {
                     mode: RetentionMode::Relaxed,
                     keep_versions: 1.try_into().unwrap(),
+                    min_superseded_days: RetentionDays::default(),
                 },
                 versioning: VersioningMode::IndependentFiles,
             },

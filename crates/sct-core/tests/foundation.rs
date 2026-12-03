@@ -36,6 +36,8 @@ mod observability_tests;
 mod policy_preview_tests;
 #[path = "support/recovery_tests.rs"]
 mod recovery_tests;
+#[path = "support/retention_floor_tests.rs"]
+mod retention_floor_tests;
 #[path = "support/storage_management_tests.rs"]
 mod storage_management_tests;
 mod support;
@@ -603,6 +605,7 @@ async fn effective_policies_atomic_scopes_and_transition_exclusion() {
         policy: RetentionPolicy {
             mode: RetentionMode::Strict,
             keep_versions: 3.try_into().unwrap(),
+            min_superseded_days: RetentionDays::default(),
         },
         versioning: VersioningMode::IndependentFiles,
     };
@@ -689,10 +692,13 @@ async fn effective_policies_atomic_scopes_and_transition_exclusion() {
     w.set_policy_constraints(
         &a,
         &r.id,
-        &root_now.revision,
-        1.try_into().unwrap(),
-        3.try_into().unwrap(),
-        false,
+        &PolicyConstraintsRequest {
+            expected_revision: root_now.revision.clone(),
+            min_versions: 1.try_into().unwrap(),
+            max_versions: 3.try_into().unwrap(),
+            allow_relaxed: false,
+            max_superseded_days: RetentionDays::MAX,
+        },
     )
     .await
     .unwrap();
@@ -715,7 +721,8 @@ async fn effective_policies_atomic_scopes_and_transition_exclusion() {
                 expected_scope_revision: root_now.revision,
                 policy: RetentionPolicy {
                     mode: RetentionMode::Relaxed,
-                    keep_versions: 3.try_into().unwrap()
+                    keep_versions: 3.try_into().unwrap(),
+                    min_superseded_days: RetentionDays::default(),
                 },
                 versioning: VersioningMode::IndependentFiles
             }
@@ -1665,6 +1672,7 @@ async fn relaxed_admission_prunes_before_bytes_and_survives_later_abort() {
     request.default_policy = RetentionPolicy {
         mode: RetentionMode::Relaxed,
         keep_versions: 3.try_into().unwrap(),
+        min_superseded_days: RetentionDays::default(),
     };
     let root = writer.create_root(&actor, &request).await.unwrap();
     let root = writer

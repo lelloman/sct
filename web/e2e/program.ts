@@ -44,7 +44,11 @@ export async function createRoot(
     display_name: display,
     mount_path: `/${randomUUID()}`,
     quota_bytes: 10000,
-    default_policy: { mode: "strict", keep_versions: 2 },
+    default_policy: {
+      mode: "strict",
+      keep_versions: 2,
+      min_superseded_days: 0,
+    },
     allocations: [{ pool_id: "browser_pool", retained_capacity_bytes: 100000 }],
     placement: {
       kind: "single",

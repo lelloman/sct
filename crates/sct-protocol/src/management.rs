@@ -66,6 +66,7 @@ dto! {
         pub min_versions: VersionCount,
         pub max_versions: VersionCount,
         pub allow_relaxed: bool,
+        pub max_superseded_days: RetentionDays,
         pub expected_upload_interval_seconds: Option<ByteCount>,
         pub last_commit_at_ms: Option<TimestampMs>,
         pub next_expected_at_ms: Option<TimestampMs>,

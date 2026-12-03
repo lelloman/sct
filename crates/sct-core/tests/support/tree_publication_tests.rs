@@ -87,6 +87,7 @@ async fn directory_publication_is_atomic_replays_receipts_and_rotates_snapshots(
             policy: RetentionPolicy {
                 mode: RetentionMode::Strict,
                 keep_versions: 2.try_into().unwrap(),
+                min_superseded_days: RetentionDays::default(),
             },
             versioning: VersioningMode::AtomicDirectory,
         },

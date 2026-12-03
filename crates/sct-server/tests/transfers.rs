@@ -484,6 +484,7 @@ async fn real_transfer_placements() {
         small_request.default_policy = RetentionPolicy {
             mode: RetentionMode::Relaxed,
             keep_versions: 3.try_into().unwrap(),
+            min_superseded_days: RetentionDays::default(),
         };
         let small = client.create_root(&small_request).await.unwrap();
         let small = client

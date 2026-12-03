@@ -3928,6 +3928,11 @@
           "expected_revision": {
             "$ref": "#/components/schemas/Revision"
           },
+          "max_superseded_days": {
+            "$ref": "#/components/schemas/RetentionDays",
+            "default": 36500,
+            "description": "Upper bound for every policy's min_superseded_days. Omitted means no\nbound beyond the protocol maximum."
+          },
           "max_versions": {
             "$ref": "#/components/schemas/VersionCount"
           },
@@ -4509,6 +4514,12 @@
         ],
         "type": "object"
       },
+      "RetentionDays": {
+        "format": "uint64",
+        "maximum": 36500,
+        "minimum": 0,
+        "type": "integer"
+      },
       "RetentionMode": {
         "enum": [
           "strict",
@@ -4521,6 +4532,11 @@
         "properties": {
           "keep_versions": {
             "$ref": "#/components/schemas/VersionCount"
+          },
+          "min_superseded_days": {
+            "$ref": "#/components/schemas/RetentionDays",
+            "default": 0,
+            "description": "A non-latest version beyond the count rule is retired only after it has\nbeen superseded for at least this many days. Omitted means 0 (no floor)."
           },
           "mode": {
             "$ref": "#/components/schemas/RetentionMode"
@@ -4763,6 +4779,9 @@
               }
             ]
           },
+          "max_superseded_days": {
+            "$ref": "#/components/schemas/RetentionDays"
+          },
           "max_versions": {
             "$ref": "#/components/schemas/VersionCount"
           },
@@ -4800,6 +4819,7 @@
           "min_versions",
           "max_versions",
           "allow_relaxed",
+          "max_superseded_days",
           "backup_freshness",
           "capabilities"
         ],

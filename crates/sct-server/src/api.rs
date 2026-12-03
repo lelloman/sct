@@ -721,16 +721,7 @@ async fn policy_constraints(
 ) -> Result<Json<RootInspection>> {
     let request = body(b)?;
     let root = identifier(&root)?;
-    s.writer
-        .set_policy_constraints(
-            &a,
-            &root,
-            &request.expected_revision,
-            request.min_versions,
-            request.max_versions,
-            request.allow_relaxed,
-        )
-        .await?;
+    s.writer.set_policy_constraints(&a, &root, &request).await?;
     Ok(Json(s.writer.inspect_root(&a, &root).await?))
 }
 

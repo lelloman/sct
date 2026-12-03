@@ -166,6 +166,10 @@ pub enum RetentionMode {
 pub struct RetentionPolicy {
     pub mode: RetentionMode,
     pub keep_versions: VersionCount,
+    /// A non-latest version beyond the count rule is retired only after it has
+    /// been superseded for at least this many days. Omitted means 0 (no floor).
+    #[serde(default)]
+    pub min_superseded_days: RetentionDays,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,6 +769,7 @@ impl Default for RetentionPolicy {
         Self {
             mode: RetentionMode::Strict,
             keep_versions: 1.try_into().unwrap(),
+            min_superseded_days: RetentionDays::default(),
         }
     }
 }
@@ -989,4 +994,8 @@ pub struct PolicyConstraintsRequest {
     pub min_versions: VersionCount,
     pub max_versions: VersionCount,
     pub allow_relaxed: bool,
+    /// Upper bound for every policy's min_superseded_days. Omitted means no
+    /// bound beyond the protocol maximum.
+    #[serde(default = "RetentionDays::max_value")]
+    pub max_superseded_days: RetentionDays,
 }

@@ -269,6 +269,7 @@ impl Writer {
                 ErrorCode::QuotaExhausted,
             )?;
         }
+        crate::policy::floor_supported(&request.default_policy)?;
         let root = id();
         let policy = id();
         sqlx::query("INSERT INTO roots(id,owner_id,display_name,mount_path,revision,state,placement,quota,default_policy,policy_id,policy_revision) VALUES($1,$2,$3,$4,$5,'disabled',$6,$7,$8,$9,$10)")

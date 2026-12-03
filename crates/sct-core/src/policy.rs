@@ -5,7 +5,7 @@ use crate::{
     roots::{json, lock_root, parse, root_row},
 };
 use sct_protocol::*;
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Row, postgres::PgRow};
 
 pub(crate) async fn effective(
     db: &mut PgConnection,
@@ -58,6 +58,21 @@ pub(crate) fn scope_parts(scope: &PolicyScope) -> (&RootId, Option<&EntryId>) {
         PolicyScope::Entry { root_id, entry_id } => (root_id, Some(entry_id)),
     }
 }
+/// Administrator constraints bound every stored policy of a root.
+pub(crate) fn within_constraints(policy: &RetentionPolicy, root: &PgRow) -> bool {
+    let versions = policy.keep_versions.get() as i64;
+    versions >= root.get::<i64, _>("min_versions")
+        && versions <= root.get::<i64, _>("max_versions")
+        && (policy.mode == RetentionMode::Strict || root.get::<bool, _>("allow_relaxed"))
+        && policy.min_superseded_days.get() as i64 <= root.get::<i64, _>("max_superseded_days")
+}
+/// The retention floor is accepted on the wire before its enforcement exists.
+pub(crate) fn floor_supported(policy: &RetentionPolicy) -> Result<()> {
+    require(
+        policy.min_superseded_days.get() == 0,
+        ErrorCode::UnsupportedOperation,
+    )
+}
 /// Ordinal is based only on descending server commit sequence, never client time.
 /// Hidden content uses the same rule. Tombstones are not content versions.
 pub fn protected(policy: &RetentionPolicy, ordinal: u64) -> bool {
@@ -94,12 +109,9 @@ impl Writer {
             !root_data.get::<bool, _>("populated"),
             ErrorCode::UnsupportedOperation,
         )?;
-        let versions = request.policy.keep_versions.get() as i64;
+        floor_supported(&request.policy)?;
         require(
-            versions >= root_data.get::<i64, _>("min_versions")
-                && versions <= root_data.get::<i64, _>("max_versions")
-                && (request.policy.mode == RetentionMode::Strict
-                    || root_data.get::<bool, _>("allow_relaxed")),
+            within_constraints(&request.policy, &root_data),
             ErrorCode::Forbidden,
         )?;
         if let Some(entry) = entry {
@@ -161,11 +173,15 @@ impl Writer {
         &self,
         actor: &Actor,
         root: &RootId,
-        expected: &Revision,
-        min: VersionCount,
-        max: VersionCount,
-        allow_relaxed: bool,
+        request: &PolicyConstraintsRequest,
     ) -> Result<()> {
+        let (expected, min, max, allow_relaxed, max_days) = (
+            &request.expected_revision,
+            request.min_versions,
+            request.max_versions,
+            request.allow_relaxed,
+            request.max_superseded_days,
+        );
         require(min.get() <= max.get(), ErrorCode::InvalidRequest)?;
         let mut tx = self.transaction().await?;
         admin(&mut tx, actor).await?;
@@ -184,11 +200,12 @@ impl Writer {
             require(
                 p.keep_versions.get() >= min.get()
                     && p.keep_versions.get() <= max.get()
-                    && (allow_relaxed || p.mode == RetentionMode::Strict),
+                    && (allow_relaxed || p.mode == RetentionMode::Strict)
+                    && p.min_superseded_days <= max_days,
                 ErrorCode::InvalidRequest,
             )?;
         }
-        sqlx::query("UPDATE roots SET min_versions=$2,max_versions=$3,allow_relaxed=$4,revision=$5 WHERE id=$1").bind(root.as_str()).bind(min.get() as i64).bind(max.get() as i64).bind(allow_relaxed).bind(id()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE roots SET min_versions=$2,max_versions=$3,allow_relaxed=$4,max_superseded_days=$5,revision=$6 WHERE id=$1").bind(root.as_str()).bind(min.get() as i64).bind(max.get() as i64).bind(allow_relaxed).bind(max_days.get() as i64).bind(id()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -202,6 +219,7 @@ mod tests {
             let strict = RetentionPolicy {
                 mode: RetentionMode::Strict,
                 keep_versions: keep.try_into().unwrap(),
+                min_superseded_days: RetentionDays::default(),
             };
             let relaxed = RetentionPolicy {
                 mode: RetentionMode::Relaxed,

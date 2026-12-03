@@ -309,7 +309,12 @@ export type Placement = { "kind": "single", backend_id: BackendId, read_policy: 
 
 export type PolicyChange = { "kind": "set", scope: PolicyScope, expected_policy_revision: Revision, policy: RetentionPolicy, } | { "kind": "inherit", scope: PolicyScope, expected_policy_revision: Revision, } | { "kind": "move", entry_id: EntryId, expected_revision: Revision, parent_id: EntryId, expected_parent_revision: Revision, name: EntryName, };
 
-export type PolicyConstraintsRequest = { expected_revision: Revision, min_versions: VersionCount, max_versions: VersionCount, allow_relaxed: boolean, };
+export type PolicyConstraintsRequest = { expected_revision: Revision, min_versions: VersionCount, max_versions: VersionCount, allow_relaxed: boolean, 
+/**
+ * Upper bound for every policy's min_superseded_days. Omitted means no
+ * bound beyond the protocol maximum.
+ */
+max_superseded_days: RetentionDays, };
 
 export type PolicyId = string & { readonly __brand: "PolicyId" };
 
@@ -363,9 +368,16 @@ export type ResizeAllocationRequest = { expected_revision: Revision, capacity_by
 
 export type ResolvePathRequest = { path: RootPath, };
 
+export type RetentionDays = number;
+
 export type RetentionMode = "strict" | "relaxed";
 
-export type RetentionPolicy = { mode: RetentionMode, keep_versions: VersionCount, };
+export type RetentionPolicy = { mode: RetentionMode, keep_versions: VersionCount, 
+/**
+ * A non-latest version beyond the count rule is retired only after it has
+ * been superseded for at least this many days. Omitted means 0 (no floor).
+ */
+min_superseded_days: RetentionDays, };
 
 export type RetryGuidance = { "kind": "never" } | { "kind": "after", delay_ms: Milliseconds, } | { "kind": "refresh", scope: RevisionScope, } | { "kind": "reconcile_upload", upload_id: UploadId, };
 
@@ -381,7 +393,7 @@ export type RootId = string & { readonly __brand: "RootId" };
 
 export type RootInspection = { id: RootId, owner_id: PrincipalId, display_name: EntryName, mount_path: RootPath, revision: Revision, state: RootState, placement: Placement, quota_bytes: ByteCount, default_policy: RetentionPolicy, capabilities: Array<Capability>, };
 
-export type RootManagement = { root_id: RootId, revision: Revision, quota_bytes: ByteCount, quota_ceiling_bytes: ByteCount, min_versions: VersionCount, max_versions: VersionCount, allow_relaxed: boolean, expected_upload_interval_seconds: ByteCount | null, last_commit_at_ms: TimestampMs | null, next_expected_at_ms: TimestampMs | null, backup_freshness: BackupFreshness, capabilities: Array<Capability>, };
+export type RootManagement = { root_id: RootId, revision: Revision, quota_bytes: ByteCount, quota_ceiling_bytes: ByteCount, min_versions: VersionCount, max_versions: VersionCount, allow_relaxed: boolean, max_superseded_days: RetentionDays, expected_upload_interval_seconds: ByteCount | null, last_commit_at_ms: TimestampMs | null, next_expected_at_ms: TimestampMs | null, backup_freshness: BackupFreshness, capabilities: Array<Capability>, };
 
 export type RootPage = { items: Array<RootInspection>, next_cursor: CursorToken | null, };
 

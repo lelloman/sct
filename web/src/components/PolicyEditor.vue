@@ -106,7 +106,11 @@ async function createPreview() {
             kind: "set",
             scope: scope.value,
             expected_policy_revision: effective.value!.revision,
-            policy: { mode: mode.value, keep_versions: keep.value },
+            policy: {
+              mode: mode.value,
+              keep_versions: keep.value,
+              min_superseded_days: 0,
+            },
           };
     preview.value = await api<ChangePreview>(
       `${base}/policy-previews`,

@@ -76,10 +76,9 @@ pub(crate) async fn validate_change(
         proposed.cloned().ok_or(Error(ErrorCode::InvalidRequest))?
     };
     let row = root_row(db, root).await?;
+    crate::policy::floor_supported(&policy)?;
     require(
-        policy.keep_versions.get() >= row.get::<i64, _>("min_versions") as u64
-            && policy.keep_versions.get() <= row.get::<i64, _>("max_versions") as u64
-            && (policy.mode == RetentionMode::Strict || row.get::<bool, _>("allow_relaxed")),
+        crate::policy::within_constraints(&policy, &row),
         ErrorCode::Forbidden,
     )?;
     Ok(policy)

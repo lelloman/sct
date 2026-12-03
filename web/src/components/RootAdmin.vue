@@ -139,7 +139,11 @@ async function save() {
         display_name: name.value,
         mount_path: mount.value,
         quota_bytes: quota.value,
-        default_policy: { mode: "strict", keep_versions: retained.value },
+        default_policy: {
+          mode: "strict",
+          keep_versions: retained.value,
+          min_superseded_days: 0,
+        },
         placement,
         allocations,
       });
@@ -176,6 +180,7 @@ async function saveConstraints() {
         min_versions: minimum.value,
         max_versions: maximum.value,
         allow_relaxed: relaxed.value,
+        max_superseded_days: management.value!.max_superseded_days,
       },
     );
     await edit(root);

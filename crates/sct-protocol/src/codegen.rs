@@ -175,6 +175,7 @@ fn register_types(
         TimestampMs,
         PageSize,
         VersionCount,
+        RetentionDays,
         Milliseconds,
         BytesPerSecond,
         Capability,
