@@ -392,7 +392,7 @@ export type RevisionScope = "archive_collection" | "archive_set" | "archive_copy
 
 export type RootAllocationRequest = { pool_id: PoolId, retained_capacity_bytes: ByteCount, };
 
-export type RootCapacityUsage = { root_id: RootId, logical_retained_bytes: ByteCount, unique_retained_bytes: ByteCount, physical_occupied_bytes: ByteCount, staging_occupied_bytes: ByteCount, reserved_bytes: ByteCount, pending_cleanup_bytes: ByteCount, };
+export type RootCapacityUsage = { root_id: RootId, quota_bytes: ByteCount, logical_retained_bytes: ByteCount, unique_retained_bytes: ByteCount, physical_occupied_bytes: ByteCount, staging_occupied_bytes: ByteCount, reserved_bytes: ByteCount, pending_cleanup_bytes: ByteCount, };
 
 export type RootId = string & { readonly __brand: "RootId" };
 
