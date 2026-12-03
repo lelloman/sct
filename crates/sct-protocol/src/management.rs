@@ -132,6 +132,7 @@ dto! {
     pub struct JobActivityPage { pub jobs: Vec<JobActivity>, pub next_cursor: Option<CursorToken> }
     pub struct RootCapacityUsage {
         pub root_id: RootId,
+        pub quota_bytes: ByteCount,
         pub logical_retained_bytes: ByteCount,
         pub unique_retained_bytes: ByteCount,
         pub physical_occupied_bytes: ByteCount,

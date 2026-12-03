@@ -682,6 +682,15 @@ async fn deferred_expiry_unblocks_a_full_quota_once_the_floor_elapses() {
         4
     );
     assert_eq!(due_in_days(&db, &r).await, None);
+    // Expiry completion refreshes the cached quota usage for metrics.
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<i64>>("SELECT retained_unique_bytes FROM roots WHERE id=$1")
+            .bind(r.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        Some(4)
+    );
     let v3 = commit(&e, &w, &a, &r, "f", b"3333").await;
     assert_eq!(
         live(&db, &r).await,

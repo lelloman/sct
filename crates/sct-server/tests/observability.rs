@@ -93,6 +93,16 @@ async fn metrics_require_admin_bound_labels_and_readiness_tracks_fencing() {
     assert_eq!(response.headers()["cache-control"], "no-store");
     let metrics = response.text().await.unwrap();
     assert!(metrics.contains("sct_http_responses_total{route=\"/api/v1/roots/{root}\",method=\"GET\",status_class=\"4xx\"} 2"));
+    for family in [
+        "sct_root_allocation_utilization_max_ratio ",
+        "sct_roots_by_allocation_utilization{band=\"at_least_95\"} ",
+        "sct_root_quota_utilization_max_ratio ",
+        "sct_roots_by_quota_utilization{band=\"below_80\"} ",
+        "sct_roots_by_quota_utilization{band=\"80_to_95\"} ",
+        "sct_root_quota_usage_stale_roots ",
+    ] {
+        assert!(metrics.contains(family), "{family}");
+    }
     for secret in [
         &admin.secret,
         &reader.secret,

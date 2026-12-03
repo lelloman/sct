@@ -4672,6 +4672,9 @@
         "physical_occupied_bytes": {
           "$ref": "#/$defs/ByteCount"
         },
+        "quota_bytes": {
+          "$ref": "#/$defs/ByteCount"
+        },
         "reserved_bytes": {
           "$ref": "#/$defs/ByteCount"
         },
@@ -4687,6 +4690,7 @@
       },
       "required": [
         "root_id",
+        "quota_bytes",
         "logical_retained_bytes",
         "unique_retained_bytes",
         "physical_occupied_bytes",

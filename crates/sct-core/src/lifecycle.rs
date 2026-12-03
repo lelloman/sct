@@ -324,6 +324,7 @@ impl TransferEngine {
             tx.commit().await?;
             return Ok(true);
         }
+        crate::inspection::refresh_retained_unique(&mut tx, &fence.root).await?;
         sqlx::query("UPDATE lifecycle_jobs SET state='completed',phase='completed',failure=NULL WHERE operation_id=$1").bind(&fence.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE change_previews SET state='completed' WHERE id=(SELECT preview_id FROM lifecycle_jobs WHERE operation_id=$1)").bind(&fence.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE operations SET state='completed',phase='completed',worker_expires_at=NULL WHERE id=$1").bind(&fence.id).execute(&mut *tx).await?;

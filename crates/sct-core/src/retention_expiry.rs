@@ -116,6 +116,7 @@ impl TransferEngine {
                 check_fence(&mut tx, fence, self.writer.epoch).await?;
                 let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM object_copies WHERE operation_id=$1 AND state IN ('writing','deleting'))").bind(&fence.id).fetch_one(&mut *tx).await?;
                 require(!pending, ErrorCode::DestinationUnavailable)?;
+                crate::inspection::refresh_retained_unique(&mut tx, &fence.root).await?;
                 sqlx::query("UPDATE roots SET retention_due_at=LEAST(retention_due_at,to_timestamp($2)) WHERE id=$1")
                     .bind(&fence.root)
                     .bind(cursor.next_due)

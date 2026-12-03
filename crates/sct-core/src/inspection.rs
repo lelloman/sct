@@ -56,14 +56,26 @@ fn failure(r: &PgRow) -> Result<Option<ErrorCode>> {
         .map(|s| Ok(serde_json::from_value(json(&s)?)?))
         .transpose()
 }
+/// Unique chunk bytes reachable from a root's retained versions ($1 = root).
+const RETAINED: &str = "WITH RECURSIVE retained(digest) AS (SELECT manifest FROM file_versions WHERE root_id=$1 AND NOT retired UNION SELECT e.child FROM retained r JOIN content_edges e ON e.root_id=$1 AND e.parent=r.digest)";
+const UNIQUE: &str = "SELECT COALESCE(sum(o.length),0)::bigint FROM retained r JOIN content_objects o ON o.root_id=$1 AND o.digest=r.digest WHERE o.kind='chunk'";
+/// Refreshes the cached quota usage read by aggregate metrics.
+pub(crate) async fn refresh_retained_unique(db: &mut PgConnection, root: &str) -> Result<()> {
+    sqlx::query(&format!("UPDATE roots SET retained_unique_bytes=({RETAINED} {UNIQUE}),retained_unique_at=clock_timestamp() WHERE id=$1"))
+        .bind(root)
+        .execute(db)
+        .await?;
+    Ok(())
+}
 impl Writer {
     pub async fn root_usage(&self, actor: &Actor, root: &RootId) -> Result<RootCapacityUsage> {
         let mut tx = self.transaction().await?;
         scope(&mut tx, actor, Some(root)).await?;
         // One SQL snapshot, graph set-union in PostgreSQL, aggregate-only results.
-        let r=sqlx::query("WITH RECURSIVE retained(digest) AS (SELECT manifest FROM file_versions WHERE root_id=$1 AND NOT retired UNION SELECT e.child FROM retained r JOIN content_edges e ON e.root_id=$1 AND e.parent=r.digest) SELECT (SELECT COALESCE(sum(length),0)::bigint FROM file_versions WHERE root_id=$1 AND NOT retired) AS logical, (SELECT COALESCE(sum(o.length),0)::bigint FROM retained r JOIN content_objects o ON o.root_id=$1 AND o.digest=r.digest WHERE o.kind='chunk') AS unique_bytes, (SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c WHERE c.root_id=$1 AND c.state<>'deleted') AS physical, (SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c JOIN allocations a ON a.id=c.allocation_id WHERE c.root_id=$1 AND c.state<>'deleted' AND a.root_id IS NULL) AS staging, (SELECT COALESCE(sum(r.bytes),0)::bigint FROM reservations r JOIN operations o ON o.id=r.operation_id WHERE o.root_id=$1) AS reserved, (SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c WHERE c.root_id=$1 AND c.state<>'deleted' AND c.pending_charge) AS pending").bind(root.as_str()).fetch_one(&mut *tx).await?;
+        let r=sqlx::query(&format!("{RETAINED} SELECT (SELECT quota FROM roots WHERE id=$1) AS quota, (SELECT COALESCE(sum(length),0)::bigint FROM file_versions WHERE root_id=$1 AND NOT retired) AS logical, ({UNIQUE}) AS unique_bytes, (SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c WHERE c.root_id=$1 AND c.state<>'deleted') AS physical, (SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c JOIN allocations a ON a.id=c.allocation_id WHERE c.root_id=$1 AND c.state<>'deleted' AND a.root_id IS NULL) AS staging, (SELECT COALESCE(sum(r.bytes),0)::bigint FROM reservations r JOIN operations o ON o.id=r.operation_id WHERE o.root_id=$1) AS reserved, (SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c WHERE c.root_id=$1 AND c.state<>'deleted' AND c.pending_charge) AS pending")).bind(root.as_str()).fetch_one(&mut *tx).await?;
         Ok(RootCapacityUsage {
             root_id: root.clone(),
+            quota_bytes: (r.get::<i64, _>("quota") as u64).try_into()?,
             logical_retained_bytes: (r.get::<i64, _>("logical") as u64).try_into()?,
             unique_retained_bytes: (r.get::<i64, _>("unique_bytes") as u64).try_into()?,
             physical_occupied_bytes: (r.get::<i64, _>("physical") as u64).try_into()?,

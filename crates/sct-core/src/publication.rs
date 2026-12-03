@@ -152,9 +152,11 @@ impl TransferEngine {
             .bind(json(&receipt)?)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE roots SET populated=true,revision=$2,last_commit_at=clock_timestamp() WHERE id=$1")
+        // The quota check's projection is exactly what remains retained.
+        sqlx::query("UPDATE roots SET populated=true,revision=$2,last_commit_at=clock_timestamp(),retained_unique_bytes=$3,retained_unique_at=clock_timestamp() WHERE id=$1")
             .bind(&s.root)
             .bind(id())
+            .bind(unique)
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE operations SET phase='published',state='cleaning_up' WHERE id=$1")

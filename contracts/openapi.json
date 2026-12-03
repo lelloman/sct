@@ -4673,6 +4673,9 @@
           "physical_occupied_bytes": {
             "$ref": "#/components/schemas/ByteCount"
           },
+          "quota_bytes": {
+            "$ref": "#/components/schemas/ByteCount"
+          },
           "reserved_bytes": {
             "$ref": "#/components/schemas/ByteCount"
           },
@@ -4688,6 +4691,7 @@
         },
         "required": [
           "root_id",
+          "quota_bytes",
           "logical_retained_bytes",
           "unique_retained_bytes",
           "physical_occupied_bytes",

@@ -124,6 +124,10 @@ pub(crate) async fn observe(
 }
 
 fn group(out: &mut String, name: &str, labels: &[&str], values: &[(String, i64)]) {
+    group_by(out, name, "state", labels, values);
+}
+/// Only the fixed `labels` are rendered; any other value is dropped.
+fn group_by(out: &mut String, name: &str, key: &str, labels: &[&str], values: &[(String, i64)]) {
     out.push_str(&format!("# TYPE {name} gauge\n"));
     for label in labels {
         let count: i64 = values
@@ -131,8 +135,21 @@ fn group(out: &mut String, name: &str, labels: &[&str], values: &[(String, i64)]
             .filter(|(value, _)| value == label)
             .map(|(_, count)| count)
             .sum();
-        out.push_str(&format!("{name}{{state=\"{label}\"}} {count}\n"));
+        out.push_str(&format!("{name}{{{key}=\"{label}\"}} {count}\n"));
     }
+}
+fn utilization(out: &mut String, kind: &str, value: &sct_core::observability::Utilization) {
+    out.push_str(&format!(
+        "# TYPE sct_root_{kind}_utilization_max_ratio gauge\nsct_root_{kind}_utilization_max_ratio {}\n",
+        value.max_ratio
+    ));
+    group_by(
+        out,
+        &format!("sct_roots_by_{kind}_utilization"),
+        "band",
+        &sct_core::observability::UTILIZATION_BANDS,
+        &value.bands,
+    );
 }
 impl HttpMetrics {
     fn render(&self) -> String {
@@ -176,6 +193,9 @@ pub(crate) fn install(router: Router, app: App) -> Router {
             group(&mut out,"sct_backup_freshness", &["not_configured","never_committed","on_time","overdue"], &snapshot.freshness);
             group(&mut out,"sct_backend_health", &["unknown","reachable","degraded","unavailable"], &snapshot.backend_health);
             for (kind,value) in snapshot.capacity { out.push_str(&format!("# TYPE sct_allocation_{kind}_bytes gauge\nsct_allocation_{kind}_bytes {value}\n")); }
+            utilization(&mut out,"allocation",&snapshot.allocation_utilization);
+            utilization(&mut out,"quota",&snapshot.quota_utilization);
+            out.push_str(&format!("# TYPE sct_root_quota_usage_stale_roots gauge\nsct_root_quota_usage_stale_roots {}\n",snapshot.quota_stale_roots));
             Ok::<_,ApiError>((StatusCode::OK,[("content-type","text/plain; version=0.0.4; charset=utf-8"),("cache-control","no-store")],out).into_response())
         }
     })).with_state(app);
@@ -207,6 +227,18 @@ mod tests {
         );
         assert!(rendered.contains("status_class=\"2xx\",le=\"+Inf\"} 2"));
         assert!(rendered.contains("sct_backend_health{state=\"reachable\"} 3"));
+        assert!(!rendered.contains("private-root-id"));
+        utilization(
+            &mut rendered,
+            "quota",
+            &sct_core::observability::Utilization {
+                max_ratio: 0.5,
+                bands: vec![("private-root-id".into(), 1), ("below_80".into(), 2)],
+            },
+        );
+        assert!(rendered.contains("sct_root_quota_utilization_max_ratio 0.5\n"));
+        assert!(rendered.contains("sct_roots_by_quota_utilization{band=\"below_80\"} 2\n"));
+        assert!(rendered.contains("sct_roots_by_quota_utilization{band=\"at_least_95\"} 0\n"));
         assert!(!rendered.contains("private-root-id"));
         assert_eq!(method("UNTRUSTED"), "OTHER");
     }
