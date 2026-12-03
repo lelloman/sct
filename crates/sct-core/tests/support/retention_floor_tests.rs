@@ -87,3 +87,28 @@ async fn retention_floor_is_refused_until_enforced_and_bound_is_stored() {
         30
     );
 }
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn sql_floor_helper_agrees_with_policy_at_day_boundaries() {
+    let (_, _, db) = setup().await;
+    for days in [0u64, 1, 7] {
+        let p = floor(days);
+        for offset in [None, Some(0), Some(1), Some(days * 86_400)]
+            .into_iter()
+            .chain((days > 0).then(|| Some(days * 86_400 - 1)))
+        {
+            let (elapsed, age): (bool, Option<f64>) = sqlx::query_as("SELECT retention_floor_elapsed(t,$1),extract(epoch FROM clock_timestamp()-t)::float8 FROM (SELECT clock_timestamp()-make_interval(secs=>$2::float8) t) x WHERE $2 IS NOT NULL UNION ALL SELECT retention_floor_elapsed(NULL,$1),NULL WHERE $2 IS NULL")
+                .bind(days as i64)
+                .bind(offset.map(|o| o as f64))
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            let age = age.map(|s| std::time::Duration::from_secs_f64(s.max(0.0)));
+            assert_eq!(
+                elapsed,
+                !sct_core::policy::floor_protected(&p, 1, age),
+                "days {days} offset {offset:?}"
+            );
+        }
+    }
+}

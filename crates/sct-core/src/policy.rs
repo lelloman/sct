@@ -6,6 +6,7 @@ use crate::{
 };
 use sct_protocol::*;
 use sqlx::{PgConnection, Row, postgres::PgRow};
+use std::time::Duration;
 
 pub(crate) async fn effective(
     db: &mut PgConnection,
@@ -75,9 +76,30 @@ pub(crate) fn floor_supported(policy: &RetentionPolicy) -> Result<()> {
 }
 /// Ordinal is based only on descending server commit sequence, never client time.
 /// Hidden content uses the same rule. Tombstones are not content versions.
-pub fn protected(policy: &RetentionPolicy, ordinal: u64) -> bool {
+pub fn count_protected(policy: &RetentionPolicy, ordinal: u64) -> bool {
     ordinal == 0 || (policy.mode == RetentionMode::Strict && ordinal < policy.keep_versions.get())
 }
+/// `age` is the database-clock time since the version stopped being latest;
+/// an unknown supersession time is protected while a floor is configured.
+pub fn floor_protected(policy: &RetentionPolicy, ordinal: u64, age: Option<Duration>) -> bool {
+    let days = policy.min_superseded_days.get();
+    ordinal > 0 && days > 0 && age.is_none_or(|age| age < Duration::from_secs(days * 86_400))
+}
+/// Not eligible for any retirement other than explicit purge.
+pub fn protected(policy: &RetentionPolicy, ordinal: u64, age: Option<Duration>) -> bool {
+    count_protected(policy, ordinal) || floor_protected(policy, ordinal, age)
+}
+/// Beyond the count rule and past the floor: retired by rotation or expiry.
+pub fn rotatable(policy: &RetentionPolicy, ordinal: u64, age: Option<Duration>) -> bool {
+    ordinal >= policy.keep_versions.get() && !floor_protected(policy, ordinal, age)
+}
+/// Interprets `extract(epoch FROM clock_timestamp()-superseded_at)`; clock skew
+/// never yields a negative age.
+pub(crate) fn age(seconds: Option<f64>) -> Option<Duration> {
+    seconds.map(|s| Duration::try_from_secs_f64(s.max(0.0)).unwrap_or(Duration::MAX))
+}
+/// Selects `age` for `policy::age` from a file_versions row aliased `v`.
+pub(crate) const AGE: &str = "extract(epoch FROM clock_timestamp()-v.superseded_at)::float8 AS age";
 impl Writer {
     pub async fn effective_policy(
         &self,
@@ -213,22 +235,62 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn policy(mode: RetentionMode, keep: u64, days: u64) -> RetentionPolicy {
+        RetentionPolicy {
+            mode,
+            keep_versions: keep.try_into().unwrap(),
+            min_superseded_days: days.try_into().unwrap(),
+        }
+    }
     #[test]
     fn latest_and_commit_order_protection() {
         for keep in [1, 3] {
-            let strict = RetentionPolicy {
-                mode: RetentionMode::Strict,
-                keep_versions: keep.try_into().unwrap(),
-                min_superseded_days: RetentionDays::default(),
-            };
-            let relaxed = RetentionPolicy {
-                mode: RetentionMode::Relaxed,
-                ..strict.clone()
-            };
+            let strict = policy(RetentionMode::Strict, keep, 0);
+            let relaxed = policy(RetentionMode::Relaxed, keep, 0);
             for ordinal in 0..5 {
-                assert_eq!(protected(&strict, ordinal), ordinal < keep);
-                assert_eq!(protected(&relaxed, ordinal), ordinal == 0);
+                // Without a floor, age (even unknown) never matters.
+                for age in [None, Some(Duration::ZERO), Some(Duration::MAX)] {
+                    assert_eq!(protected(&strict, ordinal, age), ordinal < keep);
+                    assert_eq!(protected(&relaxed, ordinal, age), ordinal == 0);
+                    assert_eq!(rotatable(&strict, ordinal, age), ordinal >= keep);
+                    assert_eq!(rotatable(&relaxed, ordinal, age), ordinal >= keep);
+                    assert!(!floor_protected(&strict, ordinal, age));
+                }
             }
         }
+    }
+    #[test]
+    fn floor_boundaries_are_whole_db_clock_days() {
+        let day = Duration::from_secs(86_400);
+        let just_before = Some(7 * day - Duration::from_secs(1));
+        let elapsed = Some(7 * day);
+        for mode in [RetentionMode::Strict, RetentionMode::Relaxed] {
+            let p = policy(mode.clone(), 1, 7);
+            assert!(floor_protected(&p, 1, just_before));
+            assert!(protected(&p, 1, just_before));
+            assert!(!rotatable(&p, 1, just_before));
+            assert!(!floor_protected(&p, 1, elapsed));
+            assert!(!protected(&p, 1, elapsed));
+            assert!(rotatable(&p, 1, elapsed));
+            // Unknown supersession time is protected while a floor exists.
+            assert!(floor_protected(&p, 3, None));
+            assert!(!rotatable(&p, 3, None));
+            // Latest is protected by the count rule, never by the floor.
+            assert!(!floor_protected(&p, 0, None));
+            assert!(protected(&p, 0, Some(Duration::MAX)));
+            assert!(!rotatable(&p, 0, Some(Duration::MAX)));
+        }
+        let strict = policy(RetentionMode::Strict, 3, 7);
+        // Inside keep-N the count rule protects regardless of the floor.
+        assert!(protected(&strict, 2, elapsed));
+        assert!(!rotatable(&strict, 2, elapsed));
+        assert!(rotatable(&strict, 3, elapsed));
+        let relaxed = policy(RetentionMode::Relaxed, 3, 7);
+        // Relaxed history inside keep-N is admission-eligible once the floor elapses.
+        assert!(protected(&relaxed, 2, just_before));
+        assert!(!protected(&relaxed, 2, elapsed));
+        assert!(!rotatable(&relaxed, 2, elapsed));
+        assert_eq!(age(Some(-5.0)), Some(Duration::ZERO));
+        assert_eq!(age(None), None);
     }
 }

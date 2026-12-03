@@ -4,7 +4,7 @@ use crate::{
     content_catalog::lock_content_root,
     error::{Error, Result, id, require},
     lease::Writer,
-    policy::{effective, protected, scope_parts},
+    policy::{AGE, age, effective, protected, rotatable, scope_parts},
     roots::{json, root_row},
 };
 use sct_protocol::*;
@@ -246,7 +246,7 @@ impl Writer {
             .map(|s| serde_json::from_str(&s))
             .transpose()?
             .unwrap_or((String::new(), 0, 0));
-        let rows=sqlx::query("SELECT id,entry_id,sequence,length FROM file_versions WHERE root_id=$1 AND NOT retired AND (entry_id,-sequence)>($2,$3) ORDER BY entry_id,-sequence LIMIT 64")
+        let rows=sqlx::query(&format!("SELECT v.id,v.entry_id,v.sequence,v.length,{AGE} FROM file_versions v WHERE v.root_id=$1 AND NOT v.retired AND (v.entry_id,-v.sequence)>($2,$3) ORDER BY v.entry_id,-v.sequence LIMIT 64"))
             .bind(root.as_str()).bind(&last_entry).bind(last_sequence).fetch_all(&mut *tx).await?;
         let mut retire_count = 0i64;
         let mut loss_count = 0i64;
@@ -260,9 +260,11 @@ impl Writer {
             if !affected(&mut tx, root.as_str(), &entry, &request.change, &old).await? {
                 continue;
             }
-            let retire = ordinal >= proposed.keep_versions.get();
-            let loses =
-                !retire && protected(&old.policy, ordinal) && !protected(&proposed, ordinal);
+            let age = age(version.get("age"));
+            let retire = rotatable(&proposed, ordinal, age);
+            let loses = !retire
+                && protected(&old.policy, ordinal, age)
+                && !protected(&proposed, ordinal, age);
             if retire || loses {
                 sqlx::query("INSERT INTO preview_versions(root_id,preview_id,version_id,retire,loses_protection) VALUES($1,$2,$3,$4,$5)")
                     .bind(root.as_str()).bind(preview.as_str()).bind(version.get::<String,_>("id")).bind(retire).bind(loses).execute(&mut *tx).await?;
