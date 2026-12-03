@@ -16,11 +16,21 @@ pub(crate) async fn audit(
     event: &str,
     details: serde_json::Value,
 ) -> Result<()> {
+    audit_as(db, Some(actor.principal_id()), root, event, details).await
+}
+/// System work (no principal) is audited with a NULL principal.
+pub(crate) async fn audit_as(
+    db: &mut PgConnection,
+    principal: Option<&str>,
+    root: Option<&str>,
+    event: &str,
+    details: serde_json::Value,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO management_audit(root_id,principal_id,event,details) VALUES($1,$2,$3,$4)",
     )
     .bind(root)
-    .bind(actor.principal_id())
+    .bind(principal)
     .bind(event)
     .bind(details)
     .execute(db)

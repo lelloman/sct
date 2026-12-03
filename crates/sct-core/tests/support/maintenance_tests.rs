@@ -230,3 +230,128 @@ async fn maintenance_retries_authorization_resume_and_capacity_obligations() {
             .unwrap();
     assert_eq!(identities, ("local_admin".into(), "rescuer".into()));
 }
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn system_retention_jobs_run_without_principal_dedupe_and_retry_busy_roots() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/retention-system", 4000).await;
+    assert_eq!(
+        w.start_maintenance(
+            &a,
+            &StartMaintenanceRequest {
+                idempotency_key: "manual-expiry".parse().unwrap(),
+                kind: MaintenanceKind::RetentionExpiry,
+                root_id: r.id.clone(),
+            }
+        )
+        .await
+        .unwrap_err()
+        .0,
+        ErrorCode::InvalidRequest
+    );
+    let due = || {
+        sqlx::query("UPDATE roots SET retention_due_at=clock_timestamp() WHERE id=$1")
+            .bind(r.id.as_str())
+            .execute(&db)
+    };
+    due().await.unwrap();
+    w.schedule_retention_expiry().await.unwrap();
+    due().await.unwrap();
+    w.schedule_retention_expiry().await.unwrap();
+    let list = ListRequest {
+        limit: 10.try_into().unwrap(),
+        cursor: None,
+    };
+    let jobs = w
+        .list_maintenance(&a, Some(&r.id), &list)
+        .await
+        .unwrap()
+        .jobs;
+    assert_eq!(jobs.len(), 1, "one active expiry job per root");
+    assert_eq!(
+        (&jobs[0].kind, &jobs[0].state),
+        (&MaintenanceKind::RetentionExpiry, &MaintenanceState::Queued)
+    );
+    assert!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT retention_due_at::text FROM roots WHERE id=$1"
+        )
+        .bind(r.id.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    // No principal: the service, not an administrator credential, runs it.
+    let claim = w.claim_maintenance(&jobs[0].id).await.unwrap().unwrap();
+    assert_eq!(
+        sqlx::query_as::<_, (Option<String>, String)>(
+            "SELECT principal_id,kind FROM operations WHERE id=$1"
+        )
+        .bind(claim.operation().id().as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        (None, "reclamation".into())
+    );
+    // A busy root (e.g. a checkpoint fence) is retried, never blocked.
+    w.finish_maintenance_batch(&claim, Err(Error(ErrorCode::RootBusy)))
+        .await
+        .unwrap();
+    let job = w.maintenance_job(&a, &jobs[0].id).await.unwrap();
+    assert_eq!(
+        (job.state, job.failure),
+        (MaintenanceState::RetryWait, Some(ErrorCode::RootBusy))
+    );
+    sqlx::query("UPDATE maintenance_jobs SET next_attempt_at=clock_timestamp() WHERE id=$1")
+        .bind(jobs[0].id.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+    let claim = w.claim_maintenance(&jobs[0].id).await.unwrap().unwrap();
+    w.finish_maintenance_batch(&claim, done()).await.unwrap();
+    assert_eq!(
+        w.maintenance_job(&a, &jobs[0].id).await.unwrap().state,
+        MaintenanceState::Completed
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM management_audit WHERE principal_id IS NULL AND event IN ('maintenance.completed','maintenance.failed_attempt') AND root_id=$1")
+            .bind(r.id.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
+    // A stuck system job can be adopted by an administrator and finished.
+    due().await.unwrap();
+    w.schedule_retention_expiry().await.unwrap();
+    let stuck = w
+        .list_maintenance(&a, Some(&r.id), &list)
+        .await
+        .unwrap()
+        .jobs
+        .into_iter()
+        .find(|j| j.state == MaintenanceState::Queued)
+        .unwrap();
+    let claim = w.claim_maintenance(&stuck.id).await.unwrap().unwrap();
+    w.finish_maintenance_batch(&claim, Err(Error(ErrorCode::IntegrityFailure)))
+        .await
+        .unwrap();
+    let blocked = w.maintenance_job(&a, &stuck.id).await.unwrap();
+    assert_eq!(blocked.state, MaintenanceState::Blocked);
+    w.resume_maintenance(&a, &stuck.id, &blocked.revision)
+        .await
+        .unwrap();
+    let claim = w.claim_maintenance(&stuck.id).await.unwrap().unwrap();
+    w.finish_maintenance_batch(&claim, done()).await.unwrap();
+    assert_eq!(
+        sqlx::query_as::<_, (Option<String>, Option<String>, String)>(
+            "SELECT principal_id,run_principal_id,state FROM maintenance_jobs WHERE id=$1"
+        )
+        .bind(stuck.id.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        (None, Some(a.principal_id().into()), "completed".into())
+    );
+}

@@ -55,6 +55,7 @@ mod graph_work;
 mod lifecycle;
 mod namespace_moves;
 mod policy_preview;
+mod retention_expiry;
 mod tree_build;
 mod tree_catalog;
 mod tree_draft;

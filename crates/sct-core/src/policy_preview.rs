@@ -78,7 +78,6 @@ pub(crate) async fn validate_change(
         proposed.cloned().ok_or(Error(ErrorCode::InvalidRequest))?
     };
     let row = root_row(db, root).await?;
-    crate::policy::floor_supported(&policy)?;
     require(
         crate::policy::within_constraints(&policy, &row),
         ErrorCode::Forbidden,

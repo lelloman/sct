@@ -401,6 +401,13 @@ async fn oidc_http_authentication_csrf_and_foundation_api() {
         .await
         .unwrap();
     assert_eq!(policy.status(), 200);
+    // Pre-floor clients omit the retention floor; it is always reported.
+    let policy: Value = policy.json().await.unwrap();
+    assert_eq!(
+        policy["policy"],
+        json!({"mode":"strict","keep_versions":1,"min_superseded_days":0})
+    );
+    assert_eq!(root["default_policy"]["min_superseded_days"], 0);
     let invalid = http
         .post(format!("{origin}/api/v1/roots/{root_id}/entries"))
         .bearer_auth(token)

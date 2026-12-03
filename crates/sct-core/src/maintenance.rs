@@ -4,7 +4,7 @@ use crate::{
     content_catalog::lock_content_root,
     error::{Error, Result, id, require},
     lease::Writer,
-    management::audit,
+    management::{audit, audit_as},
     operations::{OperationFence, check_fence},
     paging,
     roots::{json, revision},
@@ -62,13 +62,25 @@ fn inspect(row: &PgRow) -> Result<MaintenanceJob> {
             .transpose()?,
     })
 }
-fn actor(row: &PgRow) -> Actor {
-    Actor {
-        principal: row.get("run_principal_id"),
+/// None for a system job (retention expiry) that no administrator has adopted.
+fn actor(row: &PgRow) -> Option<Actor> {
+    Some(Actor {
+        principal: row.get::<Option<String>, _>("run_principal_id")?,
         credential: row
             .get::<Option<String>, _>("credential_id")
             .unwrap_or_default(),
+    })
+}
+/// System jobs run with service authority; adopted or admin jobs need an
+/// administrator credential that is still valid.
+async fn authorize_run(db: &mut sqlx::PgConnection, actor: &Option<Actor>) -> Result<()> {
+    match actor {
+        Some(actor) => auth::admin(db, actor).await,
+        None => Ok(()),
     }
+}
+fn principal(actor: &Option<Actor>) -> Option<&str> {
+    actor.as_ref().map(Actor::principal_id)
 }
 const INSPECT: &str = "SELECT *, (extract(epoch FROM next_attempt_at)*1000)::bigint AS next_ms FROM maintenance_jobs WHERE id=$1";
 impl Writer {
@@ -77,6 +89,11 @@ impl Writer {
         actor: &Actor,
         request: &StartMaintenanceRequest,
     ) -> Result<MaintenanceJob> {
+        // Retention expiry is scheduled by the service from policy state.
+        require(
+            request.kind != MaintenanceKind::RetentionExpiry,
+            ErrorCode::InvalidRequest,
+        )?;
         let mut tx = self.transaction().await?;
         auth::admin(&mut tx, actor).await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roots WHERE id=$1)")
@@ -222,11 +239,11 @@ impl Writer {
         let row=sqlx::query("SELECT * FROM maintenance_jobs WHERE id=$1 AND state IN ('queued','running','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=clock_timestamp()) AND (worker_expires_at IS NULL OR worker_expires_at<=clock_timestamp() OR server_epoch<>$2) FOR UPDATE SKIP LOCKED").bind(job.as_str()).bind(self.epoch).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
         let actor = actor(&row);
-        if let Err(error) = auth::admin(&mut tx, &actor).await {
+        if let Err(error) = authorize_run(&mut tx, &actor).await {
             sqlx::query("UPDATE maintenance_jobs SET state='blocked',failure=$2,revision=$3,worker_expires_at=NULL WHERE id=$1").bind(job.as_str()).bind(json(&error.0)?.as_str().unwrap()).bind(id()).execute(&mut *tx).await?;
-            audit(
+            audit_as(
                 &mut tx,
-                &actor,
+                principal(&actor),
                 Some(&row.get::<String, _>("root_id")),
                 "maintenance.blocked",
                 serde_json::json!({"job_id":job,"failure":error.0}),
@@ -244,7 +261,7 @@ impl Writer {
         };
         let operation = existing.unwrap_or_else(id);
         let kind: MaintenanceKind = serde_json::from_value(json(&row.get::<String, _>("kind"))?)?;
-        let epoch:i64=sqlx::query_scalar("INSERT INTO operations(id,root_id,principal_id,kind,state,server_epoch,worker_expires_at) VALUES($1,$2,$3,$4,'active',$5,clock_timestamp()+interval '30 seconds') ON CONFLICT(id) DO UPDATE SET epoch=operations.epoch+1,server_epoch=EXCLUDED.server_epoch,state='active',worker_expires_at=EXCLUDED.worker_expires_at RETURNING epoch").bind(&operation).bind(&root).bind(actor.principal_id()).bind(if kind==MaintenanceKind::MirrorRepair{"repair"}else{"reclamation"}).bind(self.epoch).fetch_one(&mut *tx).await?;
+        let epoch:i64=sqlx::query_scalar("INSERT INTO operations(id,root_id,principal_id,kind,state,server_epoch,worker_expires_at) VALUES($1,$2,$3,$4,'active',$5,clock_timestamp()+interval '30 seconds') ON CONFLICT(id) DO UPDATE SET epoch=operations.epoch+1,server_epoch=EXCLUDED.server_epoch,state='active',worker_expires_at=EXCLUDED.worker_expires_at RETURNING epoch").bind(&operation).bind(&root).bind(principal(&actor)).bind(if kind==MaintenanceKind::MirrorRepair{"repair"}else{"reclamation"}).bind(self.epoch).fetch_one(&mut *tx).await?;
         let worker_epoch:i64=sqlx::query_scalar("UPDATE maintenance_jobs SET operation_id=$2,state='running',worker_epoch=worker_epoch+1,server_epoch=$3,worker_expires_at=clock_timestamp()+interval '30 seconds',revision=$4 WHERE id=$1 RETURNING worker_epoch").bind(job.as_str()).bind(&operation).bind(self.epoch).bind(id()).fetch_one(&mut *tx).await?;
         let cursor = row.get("cursor");
         tx.commit().await?;
@@ -270,7 +287,7 @@ impl Writer {
         lock_content_root(&mut tx, &claim.fence.root).await?;
         check_fence(&mut tx, &claim.fence, self.epoch).await?;
         let run_actor = actor(&row);
-        let result = match auth::admin(&mut tx, &run_actor).await {
+        let result = match authorize_run(&mut tx, &run_actor).await {
             Ok(()) => result,
             Err(error) => Err(error),
         };
@@ -284,9 +301,9 @@ impl Writer {
                     let pending:bool=sqlx::query_scalar("SELECT uncertain_io OR EXISTS(SELECT 1 FROM reservations WHERE operation_id=$1) OR EXISTS(SELECT 1 FROM object_copies c JOIN allocations a ON a.id=c.allocation_id WHERE c.operation_id=$1 AND c.state<>'deleted' AND (a.root_id IS NULL OR c.state IN ('writing','deleting'))) FROM operations WHERE id=$1").bind(&claim.fence.id).fetch_one(&mut *tx).await?;
                     require(!pending, ErrorCode::RootBusy)?;
                     sqlx::query("UPDATE operations SET state='completed',worker_expires_at=NULL WHERE id=$1").bind(&claim.fence.id).execute(&mut *tx).await?;
-                    audit(
+                    audit_as(
                         &mut tx,
-                        &run_actor,
+                        principal(&run_actor),
                         Some(&claim.fence.root),
                         "maintenance.completed",
                         serde_json::json!({"job_id":claim.job}),
@@ -297,13 +314,15 @@ impl Writer {
             }
             Err(error) => {
                 let attempts = row.get::<i32, _>("attempts") + 1;
+                // Expiry competes with user work and checkpoints for the root.
                 let retry = matches!(
                     error.0,
                     ErrorCode::DestinationUnavailable
                         | ErrorCode::RateLimited
                         | ErrorCode::InternalError
                         | ErrorCode::RevisionConflict
-                );
+                ) || (claim.kind == MaintenanceKind::RetentionExpiry
+                    && error.0 == ErrorCode::RootBusy);
                 let state = if retry && attempts < 5 {
                     "retry_wait"
                 } else if retry {
@@ -312,7 +331,11 @@ impl Writer {
                     "blocked"
                 };
                 sqlx::query("UPDATE maintenance_jobs SET state=$2,attempts=$3,next_attempt_at=CASE WHEN $2='retry_wait' THEN clock_timestamp()+make_interval(secs=>$4) ELSE NULL END,failure=$5,worker_expires_at=NULL,revision=$6 WHERE id=$1").bind(&claim.job).bind(state).bind(attempts.min(100)).bind(maintenance_retry_seconds(attempts)).bind(json(&error.0)?.as_str().unwrap()).bind(id()).execute(&mut *tx).await?;
-                audit(&mut tx,&run_actor,Some(&claim.fence.root),"maintenance.failed_attempt",serde_json::json!({"job_id":claim.job,"state":state,"attempts":attempts,"failure":error.0})).await?;
+                audit_as(&mut tx,principal(&run_actor),Some(&claim.fence.root),"maintenance.failed_attempt",serde_json::json!({"job_id":claim.job,"state":state,"attempts":attempts,"failure":error.0})).await?;
+                if claim.kind == MaintenanceKind::RetentionExpiry && state == "failed" {
+                    // Exhausted retries must not strand floor-held history.
+                    sqlx::query("UPDATE roots SET retention_due_at=LEAST(retention_due_at,clock_timestamp()+interval '1 hour') WHERE id=$1").bind(&claim.fence.root).execute(&mut *tx).await?;
+                }
             }
         }
         tx.commit().await?;
@@ -322,7 +345,7 @@ impl Writer {
         let mut tx = self.transaction().await?;
         let row=sqlx::query("SELECT * FROM maintenance_jobs WHERE id=$1 AND state='running' AND worker_epoch=$2 AND server_epoch=$3 AND worker_expires_at>clock_timestamp() FOR UPDATE")
             .bind(&claim.job).bind(claim.worker_epoch).bind(self.epoch).fetch_optional(&mut *tx).await?.ok_or(Error(ErrorCode::RevisionConflict))?;
-        auth::admin(&mut tx, &actor(&row)).await?;
+        authorize_run(&mut tx, &actor(&row)).await?;
         check_fence(&mut tx, &claim.fence, self.epoch).await?;
         sqlx::query("UPDATE operations SET worker_expires_at=clock_timestamp()+interval '30 seconds' WHERE id=$1").bind(&claim.fence.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE maintenance_jobs SET worker_expires_at=clock_timestamp()+interval '30 seconds' WHERE id=$1").bind(&claim.job).execute(&mut *tx).await?;

@@ -67,13 +67,6 @@ pub(crate) fn within_constraints(policy: &RetentionPolicy, root: &PgRow) -> bool
         && (policy.mode == RetentionMode::Strict || root.get::<bool, _>("allow_relaxed"))
         && policy.min_superseded_days.get() as i64 <= root.get::<i64, _>("max_superseded_days")
 }
-/// The retention floor is accepted on the wire before its enforcement exists.
-pub(crate) fn floor_supported(policy: &RetentionPolicy) -> Result<()> {
-    require(
-        policy.min_superseded_days.get() == 0,
-        ErrorCode::UnsupportedOperation,
-    )
-}
 /// Ordinal is based only on descending server commit sequence, never client time.
 /// Hidden content uses the same rule. Tombstones are not content versions.
 pub fn count_protected(policy: &RetentionPolicy, ordinal: u64) -> bool {
@@ -131,7 +124,6 @@ impl Writer {
             !root_data.get::<bool, _>("populated"),
             ErrorCode::UnsupportedOperation,
         )?;
-        floor_supported(&request.policy)?;
         require(
             within_constraints(&request.policy, &root_data),
             ErrorCode::Forbidden,

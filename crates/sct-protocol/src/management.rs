@@ -19,7 +19,7 @@ macro_rules! enumeration {
 }
 enumeration! {
     pub enum BackupFreshness { NotConfigured, NeverCommitted, OnTime, Overdue }
-    pub enum MaintenanceKind { IntegrityScan, MirrorRepair }
+    pub enum MaintenanceKind { IntegrityScan, MirrorRepair, RetentionExpiry }
     pub enum MaintenanceState { Queued, Running, RetryWait, Blocked, Completed, Failed }
     pub enum IntegrityFindingKind { Missing, Corrupt, Inaccessible, CatalogInconsistent }
     pub enum CheckpointState { Fencing, Exporting, Exported, Failed, Released }

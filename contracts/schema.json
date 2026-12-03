@@ -3513,7 +3513,8 @@
     "MaintenanceKind": {
       "enum": [
         "integrity_scan",
-        "mirror_repair"
+        "mirror_repair",
+        "retention_expiry"
       ],
       "type": "string"
     },

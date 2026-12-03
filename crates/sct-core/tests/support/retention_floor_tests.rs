@@ -112,55 +112,18 @@ fn floor(days: u64) -> RetentionPolicy {
 }
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn retention_floor_is_refused_until_enforced_and_bound_is_stored() {
+async fn floor_policies_are_accepted_within_the_administrator_bound() {
     let (w, a, _) = setup().await;
-    let mut req = request(a.principal_id(), "/floor-gate", 4000);
+    let mut req = request(a.principal_id(), "/floor-bound-api", 4000);
     req.default_policy = floor(7);
-    assert_eq!(
-        w.create_root(&a, &req).await.unwrap_err().0,
-        ErrorCode::UnsupportedOperation
-    );
-    let r = root(&w, &a, "/floor-gate", 4000).await;
+    let created = w.create_root(&a, &req).await.unwrap();
+    assert_eq!(created.default_policy, floor(7));
+    let r = root(&w, &a, "/floor-api", 4000).await;
     let scope = PolicyScope::Root {
         root_id: r.id.clone(),
     };
     let current = w.effective_policy(&a, &scope).await.unwrap();
     assert_eq!(current.policy, floor(0));
-    assert_eq!(
-        w.set_policy(
-            &a,
-            &SetPolicyRequest {
-                scope: scope.clone(),
-                expected_revision: current.revision.clone(),
-                expected_scope_revision: r.revision.clone(),
-                policy: floor(7),
-                versioning: VersioningMode::IndependentFiles,
-            },
-        )
-        .await
-        .unwrap_err()
-        .0,
-        ErrorCode::UnsupportedOperation
-    );
-    let change = PolicyChange::Set {
-        scope,
-        expected_policy_revision: current.revision,
-        policy: floor(7),
-    };
-    assert_eq!(
-        w.preview_change(
-            &a,
-            &r.id,
-            &PreviewChangeRequest {
-                expected_root_revision: r.revision.clone(),
-                change,
-            },
-        )
-        .await
-        .unwrap_err()
-        .0,
-        ErrorCode::UnsupportedOperation
-    );
     assert_eq!(
         w.root_management(&a, &r.id)
             .await
@@ -189,6 +152,35 @@ async fn retention_floor_is_refused_until_enforced_and_bound_is_stored() {
             .get(),
         30
     );
+    let r = w.inspect_root(&a, &r.id).await.unwrap();
+    let set = |days: u64| SetPolicyRequest {
+        scope: scope.clone(),
+        expected_revision: current.revision.clone(),
+        expected_scope_revision: r.revision.clone(),
+        policy: floor(days),
+        versioning: VersioningMode::IndependentFiles,
+    };
+    assert_eq!(
+        w.set_policy(&a, &set(31)).await.unwrap_err().0,
+        ErrorCode::Forbidden
+    );
+    let change = |days: u64| PreviewChangeRequest {
+        expected_root_revision: r.revision.clone(),
+        change: PolicyChange::Set {
+            scope: scope.clone(),
+            expected_policy_revision: current.revision.clone(),
+            policy: floor(days),
+        },
+    };
+    assert_eq!(
+        w.preview_change(&a, &r.id, &change(31))
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::Forbidden
+    );
+    w.preview_change(&a, &r.id, &change(30)).await.unwrap();
+    assert_eq!(w.set_policy(&a, &set(30)).await.unwrap().policy, floor(30));
 }
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
@@ -607,4 +599,278 @@ async fn constraints_cannot_undercut_an_existing_floor() {
     w.set_policy_constraints(&a, &r.id, &constraints(30, revision))
         .await
         .unwrap();
+}
+async fn drive_expiry(e: &TransferEngine, w: &Writer, a: &Actor, r: &RootId) -> MaintenanceJob {
+    let list = ListRequest {
+        limit: 100.try_into().unwrap(),
+        cursor: None,
+    };
+    for _ in 0..20 {
+        e.tick().await.unwrap();
+        let jobs = w.list_maintenance(a, Some(r), &list).await.unwrap().jobs;
+        if let Some(job) = jobs
+            .iter()
+            .rev()
+            .find(|j| j.kind == MaintenanceKind::RetentionExpiry)
+            && job.state == MaintenanceState::Completed
+        {
+            return job.clone();
+        }
+    }
+    panic!("retention expiry did not complete");
+}
+async fn make_due(db: &PgPool, r: &RootId) {
+    sqlx::query("UPDATE roots SET retention_due_at=clock_timestamp() WHERE id=$1")
+        .bind(r.as_str())
+        .execute(db)
+        .await
+        .unwrap();
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn deferred_expiry_unblocks_a_full_quota_once_the_floor_elapses() {
+    let (w, a, db) = setup().await;
+    let mut req = request(a.principal_id(), "/floor-expiry", 4000);
+    req.quota_bytes = 10.try_into().unwrap();
+    req.default_policy = floor(7);
+    let r = w.create_root(&a, &req).await.unwrap();
+    let r = w
+        .update_root(
+            &a,
+            &r.id,
+            &UpdateRootRequest {
+                expected_revision: r.revision,
+                display_name: r.display_name,
+                state: RootState::Enabled,
+                placement: r.placement,
+                quota_bytes: r.quota_bytes,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let e = engine(&w);
+    let v1 = commit(&e, &w, &a, &r, "f", b"1111").await;
+    let v2 = commit(&e, &w, &a, &r, "f", b"2222").await;
+    assert_eq!(
+        admission(&e, &w, &a, &r, "f", b"3333").await.unwrap_err(),
+        ErrorCode::QuotaExhausted
+    );
+    // Not yet due: ticking queues nothing and nothing is retired.
+    e.tick().await.unwrap();
+    assert_eq!(live(&db, &r).await.len(), 2);
+    backdate(&db, &v1.version_id, 7).await;
+    make_due(&db, &r).await;
+    let job = drive_expiry(&e, &w, &a, &r).await;
+    assert!(job.processed.get() >= 2);
+    assert_eq!(live(&db, &r).await, [v2.version_id.as_str()]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transfer_audit WHERE event='retention_expiry_retirement' AND details->>'version_id'=$1")
+            .bind(v1.version_id.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        1
+    );
+    // Payload of the retired version is reclaimed and nothing more is due.
+    assert_eq!(
+        w.root_usage(&a, &r)
+            .await
+            .unwrap()
+            .unique_retained_bytes
+            .get(),
+        4
+    );
+    assert_eq!(due_in_days(&db, &r).await, None);
+    let v3 = commit(&e, &w, &a, &r, "f", b"3333").await;
+    assert_eq!(
+        live(&db, &r).await,
+        [v2.version_id.as_str(), v3.version_id.as_str()]
+    );
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn expiry_reschedules_for_history_still_inside_the_floor() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/floor-next", 4000).await.id;
+    let e = engine(&w);
+    install(
+        &db,
+        &r,
+        json!({"mode":"strict","keep_versions":1,"min_superseded_days":7}),
+        4000,
+    )
+    .await;
+    let v = futures_sequence(&e, &w, &a, &r, &[b"aaaa", b"bbbb", b"cccc"]).await;
+    backdate(&db, &v[0].version_id, 8).await;
+    backdate(&db, &v[1].version_id, 2).await;
+    make_due(&db, &r).await;
+    drive_expiry(&e, &w, &a, &r).await;
+    assert_eq!(
+        live(&db, &r).await,
+        [v[1].version_id.as_str(), v[2].version_id.as_str()]
+    );
+    // v[1] was superseded two days ago: due again in five days.
+    let due = due_in_days(&db, &r).await.unwrap();
+    assert!((4.99..=5.0).contains(&due), "{due}");
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn previews_defer_retirement_when_a_floor_is_introduced() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/floor-defer", 4000).await.id;
+    let e = engine(&w);
+    install(&db, &r, json!({"mode":"strict","keep_versions":3}), 4000).await;
+    let v = futures_sequence(&e, &w, &a, &r, &[b"aaaa", b"bbbb", b"cccc"]).await;
+    backdate(&db, &v[0].version_id, 30).await;
+    let scope = PolicyScope::Root { root_id: r.clone() };
+    let current = w.effective_policy(&a, &scope).await.unwrap();
+    let preview = complete_preview(
+        &w,
+        &a,
+        &r,
+        PolicyChange::Set {
+            scope,
+            expected_policy_revision: current.revision,
+            policy: floor(7),
+        },
+    )
+    .await;
+    // v[0] has been superseded for 30 days and retires now; v[1] waits.
+    assert_eq!(
+        (
+            preview.versions_to_retire.get(),
+            preview.versions_deferred.get(),
+            preview.versions_losing_protection.get()
+        ),
+        (1, 1, 0)
+    );
+    let versions = w
+        .preview_versions(
+            &a,
+            &r,
+            &preview.id,
+            &ListRequest {
+                limit: 10.try_into().unwrap(),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap()
+        .versions;
+    let effects: BTreeMap<String, (bool, bool, bool)> = versions
+        .iter()
+        .map(|p| {
+            (
+                p.version_id.as_str().into(),
+                (p.retire, p.deferred, p.loses_protection),
+            )
+        })
+        .collect();
+    assert_eq!(
+        effects,
+        BTreeMap::from([
+            (v[0].version_id.as_str().into(), (true, false, false)),
+            (v[1].version_id.as_str().into(), (false, true, false)),
+        ])
+    );
+    let job = e
+        .apply_change(
+            &a,
+            &r,
+            &ApplyChangeRequest {
+                idempotency_key: "floor-introduced".parse().unwrap(),
+                preview_id: preview.id,
+                expected_root_revision: preview.root_revision,
+                acknowledge_retention_effect: true,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        e.tick().await.unwrap();
+    }
+    assert_eq!(
+        e.lifecycle_job(&a, &r, &job.id).await.unwrap().state,
+        LifecycleState::Completed
+    );
+    drive_expiry(&e, &w, &a, &r).await;
+    assert_eq!(
+        live(&db, &r).await,
+        [v[1].version_id.as_str(), v[2].version_id.as_str()]
+    );
+    let due = due_in_days(&db, &r).await.unwrap();
+    assert!((6.99..=7.0).contains(&due), "{due}");
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn moving_into_a_floor_scope_schedules_expiry() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/floor-move", 4000).await.id;
+    let e = engine(&w);
+    let top = w.resolve_path(&a, &r, &"/".parse().unwrap()).await.unwrap();
+    let held = mkdir(
+        &w,
+        &a,
+        &r,
+        &top.id,
+        "held",
+        VersioningMode::IndependentFiles,
+    )
+    .await;
+    let scope = PolicyScope::Entry {
+        root_id: r.clone(),
+        entry_id: held.id.clone(),
+    };
+    let inherited = w.effective_policy(&a, &scope).await.unwrap();
+    w.set_policy(
+        &a,
+        &SetPolicyRequest {
+            scope,
+            expected_revision: inherited.revision,
+            expected_scope_revision: held.revision.clone(),
+            policy: floor(7),
+            versioning: VersioningMode::IndependentFiles,
+        },
+    )
+    .await
+    .unwrap();
+    commit(&e, &w, &a, &r, "f", b"ffff").await;
+    let file = w
+        .resolve_path(&a, &r, &"/f".parse().unwrap())
+        .await
+        .unwrap();
+    let held = w.inspect_entry(&a, &held.id).await.unwrap();
+    assert_eq!(due_in_days(&db, &r).await, None);
+    let preview = complete_preview(
+        &w,
+        &a,
+        &r,
+        PolicyChange::Move {
+            entry_id: file.id.clone(),
+            expected_revision: file.revision.clone(),
+            parent_id: held.id.clone(),
+            expected_parent_revision: held.revision.clone(),
+            name: "f".parse().unwrap(),
+        },
+    )
+    .await;
+    e.apply_change(
+        &a,
+        &r,
+        &ApplyChangeRequest {
+            idempotency_key: "floor-move".parse().unwrap(),
+            preview_id: preview.id,
+            expected_root_revision: preview.root_revision,
+            acknowledge_retention_effect: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(due_in_days(&db, &r).await.unwrap() <= 0.0);
+    for _ in 0..5 {
+        e.tick().await.unwrap();
+    }
+    drive_expiry(&e, &w, &a, &r).await;
+    assert_eq!(live(&db, &r).await.len(), 1);
 }

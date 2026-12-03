@@ -271,6 +271,7 @@ impl MaintenanceExecutor for TransferEngine {
         match claim.kind {
             MaintenanceKind::IntegrityScan => self.integrity_batch(claim).await,
             MaintenanceKind::MirrorRepair => self.repair_batch(claim).await,
+            MaintenanceKind::RetentionExpiry => self.retention_expiry_batch(claim).await,
         }
     }
 }
