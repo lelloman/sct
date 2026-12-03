@@ -34,6 +34,12 @@ pub async fn database_through(version: Option<i64>) -> (Catalog, PgPool) {
             .into_owned()
             .into_iter()
             .filter(|m| m.version <= version)
+            // Directory sources derive "draft names" from file names; the embedded
+            // catalog ledger (and its preflight) records "draft_names".
+            .map(|mut m| {
+                m.description = m.description.replace(' ', "_").into();
+                m
+            })
             .collect::<Vec<_>>()
             .into();
         migrator.run(&pool).await.unwrap();

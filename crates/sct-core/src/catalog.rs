@@ -201,6 +201,13 @@ impl Catalog {
                 include_str!("../migrations/0025_archive_copies.sql").into(),
                 false,
             ),
+            sqlx::migrate::Migration::new(
+                26,
+                "retention_floor".into(),
+                sqlx::migrate::MigrationType::Simple,
+                include_str!("../migrations/0026_retention_floor.sql").into(),
+                false,
+            ),
         ];
         let migrator = sqlx::migrate::Migrator {
             migrations: migrations.into(),

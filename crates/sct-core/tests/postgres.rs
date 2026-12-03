@@ -238,3 +238,88 @@ async fn management_catalog_rejects_invalid_states_and_rolls_back_audit() {
         0
     );
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/test-integration"]
+async fn retention_floor_upgrade_backfills_supersession_from_publications() {
+    let (catalog, pool) = support::database_through(Some(25)).await;
+    sqlx::raw_sql("INSERT INTO principals(id) VALUES('owner');
+        INSERT INTO roots(id,owner_id,display_name,mount_path,revision,state,placement,quota,default_policy,policy_id,policy_revision)
+        VALUES('root','owner','root','/','revision','enabled','{}',4000,'{\"mode\":\"strict\",\"keep_versions\":3}','policy','revision'),
+        ('idle','owner','idle','/idle','revision','enabled','{}',4000,'{}','idle-policy','revision');
+        INSERT INTO entries(id,root_id,name,kind,revision) VALUES('dir','root','root','directory','r');
+        INSERT INTO entries(id,root_id,parent_id,name,kind,revision) VALUES('file','root','dir','file','file','r');
+        INSERT INTO content_objects(root_id,digest,kind,length,body) VALUES
+        ('root',repeat('a',64),'file',1,'\\x00'),('root',repeat('b',64),'file',1,'\\x00'),
+        ('root',repeat('c',64),'file',1,'\\x00'),('root',repeat('d',64),'file',1,'\\x00');
+        INSERT INTO file_versions(id,root_id,entry_id,manifest,length,retired) VALUES
+        ('v1','root','file',repeat('a',64),1,true),('v2','root','file',repeat('b',64),1,false),
+        ('v3','root','file',repeat('c',64),1,false),('v4','root','file',repeat('d',64),1,false);
+        UPDATE entries SET current_version_id='v4' WHERE id='file';
+        INSERT INTO operations(id,root_id,principal_id,kind,state,server_epoch) VALUES('op','root','owner','upload','completed',1);
+        INSERT INTO transfer_audit(root_id,operation_id,event,details,created_at) VALUES
+        ('root','op','publication','{\"version_id\":\"v2\"}','2026-01-02T00:00:00Z'),
+        ('root','op','publication','{\"version_id\":\"v4\"}','2026-01-04T00:00:00Z'),
+        ('root','op','publication','{\"version_id\":\"v4\"}','2026-01-05T00:00:00Z'),
+        ('root','op','admission_retirement','{\"version_id\":\"v3\"}','2026-01-01T00:00:00Z');")
+        .execute(&pool).await.unwrap();
+    let serial = |root: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT mutation_serial FROM roots WHERE id=$1")
+                .bind(root)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let (before, idle) = (serial("root").await, serial("idle").await);
+    let started: f64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    catalog.migrate().await.unwrap();
+    let rows: Vec<(String, Option<f64>)> = sqlx::query_as(
+        "SELECT id,extract(epoch FROM superseded_at)::float8 FROM file_versions ORDER BY sequence",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let day = |d: i64| Some((1_767_225_600 + (d - 1) * 86_400) as f64);
+    assert_eq!(rows[0], ("v1".into(), day(2)));
+    // v3's successor has no publication audit: migration time is the fallback.
+    assert_eq!(rows[1].0, "v2");
+    assert!(rows[1].1.unwrap() >= started);
+    assert_eq!(rows[2], ("v3".into(), day(4)));
+    assert_eq!(rows[3], ("v4".into(), None));
+    // One generation bump per affected root invalidates earlier previews.
+    assert_eq!(serial("root").await, before + 1);
+    assert_eq!(serial("idle").await, idle);
+    assert!(
+        sqlx::query("UPDATE file_versions SET superseded_at=clock_timestamp() WHERE id='v1'")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE file_versions SET superseded_at=clock_timestamp() WHERE id='v4'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_as::<_, (bool, bool, bool)>("SELECT retention_floor_elapsed(NULL,0),retention_floor_elapsed(NULL,1),retention_floor_elapsed(clock_timestamp()-interval '2 days',1)")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        (true, false, true)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT max_superseded_days FROM roots WHERE id='root'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        36500
+    );
+    assert!(sqlx::query("INSERT INTO maintenance_jobs(id,root_id,key,request,kind,revision) VALUES('j','root','k','{}','integrity_scan','r')").execute(&pool).await.is_err());
+    sqlx::query("INSERT INTO maintenance_jobs(id,root_id,key,request,kind,revision) VALUES('j','root','k','{}','retention_expiry','r')").execute(&pool).await.unwrap();
+    assert!(sqlx::query("INSERT INTO maintenance_jobs(id,root_id,key,request,kind,revision) VALUES('j2','root','k','{}','retention_expiry','r')").execute(&pool).await.is_err());
+}

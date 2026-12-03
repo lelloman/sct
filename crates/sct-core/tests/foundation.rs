@@ -1566,6 +1566,37 @@ async fn publication_keep_one_receipts_and_pinned_outgoing_accounting() {
         .await
         .unwrap();
     assert_ne!(newest.version_id, receipt.version_id);
+    let superseded: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT id,superseded_at IS NOT NULL FROM file_versions WHERE root_id=$1 ORDER BY sequence",
+    )
+    .bind(root.id.as_str())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        superseded,
+        vec![
+            (receipt.version_id.as_str().into(), true),
+            (newest.version_id.as_str().into(), false)
+        ]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM file_versions v WHERE NOT v.retired AND v.superseded_at IS NULL AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.current_version_id=v.id)")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    // Supersession time is write-once.
+    assert!(
+        sqlx::query(
+            "UPDATE file_versions SET superseded_at=superseded_at-interval '1 day' WHERE id=$1"
+        )
+        .bind(receipt.version_id.as_str())
+        .execute(&pool)
+        .await
+        .is_err()
+    );
     engine.tick().await.unwrap();
     let pending: i64 =
         sqlx::query_scalar("SELECT pending_cleanup FROM allocations WHERE root_id IS NULL")
@@ -1674,6 +1705,14 @@ async fn relaxed_admission_prunes_before_bytes_and_survives_later_abort() {
         .commit_upload(&actor, &root.id, &second)
         .await
         .unwrap();
+    // Every retained non-latest version records when it stopped being latest.
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>("SELECT count(*) FILTER(WHERE superseded_at IS NOT NULL),count(*) FROM file_versions v WHERE NOT v.retired AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.current_version_id=v.id)")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
     let pin = writer
         .pin_version(&actor, &root.id, &oldest.version_id)
         .await

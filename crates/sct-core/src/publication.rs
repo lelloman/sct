@@ -123,6 +123,8 @@ impl TransferEngine {
             UploadRequest::Tree(_) => "directory",
         };
         let sequence:i64=sqlx::query_scalar("INSERT INTO file_versions(id,root_id,entry_id,manifest,length,kind) SELECT $1,$2,$3,digest,length,$5 FROM content_objects WHERE root_id=$2 AND digest=$4 AND kind=$5 RETURNING sequence").bind(&version).bind(&s.root).bind(&entry).bind(&manifest).bind(kind).fetch_one(&mut *tx).await?;
+        // The retention floor counts from the moment a version stops being latest.
+        sqlx::query("UPDATE file_versions SET superseded_at=clock_timestamp() WHERE id=(SELECT current_version_id FROM entries WHERE root_id=$1 AND id=$2) AND superseded_at IS NULL").bind(&s.root).bind(&entry).execute(&mut *tx).await?;
         sqlx::query("UPDATE entries SET current_version_id=$2,revision=$3 WHERE id=$1")
             .bind(&entry)
             .bind(&version)
