@@ -313,6 +313,16 @@ Decision: every configured mirrored destination is a permanent required replica.
 
 Delivery decision: build the entire planned system with unit, integration, and E2E tests, using end-to-end acceptance scenarios to drive implementation. All five milestones remain required. Amend task A/SCT-6 and epic SCT-1 to establish test entry points, the E2E harness, and the initial executable acceptance scenarios; later milestones extend them against real implementations. Pending scenarios must not count as passing acceptance. Apply the unit/integration/E2E acceptance strategy across all milestone epics; no implementation is complete solely because its unit tests pass.
 
+## Retention time floor (approved 2026-12-03)
+
+Outcome and scope:
+
+> Add `min_superseded_days` to retention policies: beyond-count history is retired by rotation, relaxed pruning or a system expiry job only after it has been superseded for the configured number of 86 400-second days. Record a write-once supersession instant (backfilled from publication audit), defer retirement in previews, bound the floor with an administrator constraint, and expose aggregate quota/allocation utilization metrics plus `quota_bytes` in root usage. Checkpoint packages move to schema 26.
+
+Exit criteria:
+
+> Floor 0 behaves exactly as before. Floor-held history makes a full root reject uploads with the existing capacity errors without touching stored data, and the expiry job un-blocks it once the floor elapses. Tests cover day boundaries against the SQL helper, strict/relaxed/atomic/read-pinned cases, opportunistic retirement at publication, preview deferral, constraint enforcement, system-job claim/dedupe/retry/adoption, migration backfill and metrics without root identities.
+
 ## Approved dependency graph and execution order
 
 These `blocks` edges are recorded in Crumbles (arrows point from prerequisite to dependent):

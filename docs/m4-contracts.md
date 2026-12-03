@@ -273,6 +273,21 @@ Neither successful reads nor findings promote copies, delete bytes, or release
 charges. Completed means the scan finished; health requires reviewing its findings.
 Ordinary transfer cleanup cannot take over a maintenance-owned operation.
 
+### Retention expiry
+
+`retention_expiry` jobs are system work: the service queues at most one active
+job per enabled root whose `retention_due_at` has passed (set by publications
+that keep floor-held history, by applying a floor-related policy change, and by
+the previous expiry run for the next earliest floor instant). They have no
+principal; administrators cannot start them through `POST /admin/maintenance`
+but see them in maintenance listings and may resume a blocked or failed one,
+which binds their credential like any resume. A job owns the root like other
+reclamation, retires beyond-count versions whose floor has elapsed in bounded
+batches (audited as `retention_expiry_retirement`), reclaims unreferenced
+copies, refreshes the cached quota usage and reschedules the root. A busy root
+(`root_busy`) is retried rather than blocked; exhausted retries re-arm the root
+an hour later. Audit records for system work have no principal.
+
 ### Verified mirror repair (SCT-49)
 
 Administrators can POST `StartMaintenanceRequest` with kind `mirror_repair` to

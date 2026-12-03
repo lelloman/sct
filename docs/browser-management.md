@@ -17,7 +17,11 @@ deletion controls. Those operations belong to authorized API/SDK programs.
 Root management tabs follow effective grants. Root managers can change permitted
 settings and quotas within the administrator's ceiling. Policy managers preview
 retention changes, inspect affected versions and acknowledge retirement before
-applying. Large previews/jobs advance in bounded batches; continue or resume the
+applying. The policy form includes the minimum days a replaced version is kept
+before retirement; previews show versions to retire now, to retire later
+(held by that floor) and losing protection. Administrators set the maximum
+floor with the root's retention constraints, and maintenance lists show the
+automatic retention expiry jobs. Large previews/jobs advance in bounded batches; continue or resume the
 displayed operation when requested. Grant managers can delegate only capabilities
 they hold. Revision conflicts require refreshing before submitting again.
 

@@ -99,6 +99,9 @@ test("administrator provisions physical storage and root limits with guarded all
       .getByLabel("Maximum retained versions", { exact: true })
       .fill("5");
     await page
+      .getByLabel("Maximum days superseded before retirement", { exact: true })
+      .fill("90");
+    await page
       .getByRole("button", { name: "Save retention constraints" })
       .click();
     await expect(page.getByRole("status")).toHaveText(
@@ -121,6 +124,7 @@ test("administrator provisions physical storage and root limits with guarded all
     );
     expect(management.quota_ceiling_bytes).toBe(15000);
     expect(management.max_versions).toBe(5);
+    expect(management.max_superseded_days).toBe(90);
     await page
       .getByRole("button", { name: "Allocations", exact: true })
       .click();

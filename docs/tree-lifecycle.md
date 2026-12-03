@@ -140,7 +140,11 @@ retained versions per request using a persisted commit-order cursor. Inspect wit
 Hidden histories participate; explicit overrides beneath the selected scope do
 not. Atomic history is evaluated only at its directory boundary. Set and inherit
 preserve versioning mode. Root defaults cannot inherit.
-Retirement and protection-loss counts are disjoint: the latter counts versions
+Retirement, deferral and protection-loss counts are disjoint. Deferred versions
+(`versions_deferred`, per-version `deferred`) leave the count rule's protection
+but are kept until the proposed retention floor (`min_superseded_days`) has
+elapsed since they were superseded; the automatic retention expiry job retires
+them later, so they are not part of this job. Protection loss counts versions
 that remain retained but become eligible for relaxed pruning. The byte estimate
 is an upper bound on unique logical payload represented by retiring versions,
 capped at the protocol's root quota maximum. Shared content, mirrors and readers
@@ -160,7 +164,10 @@ rollback endpoint exists. Physical cleanup can retry automatically; uncertain
 deletes remain charged. Jobs retain ownership through pinned retired readers and
 confirm cleanup before atomically completing the job and releasing the root.
 Reads continue throughout. Completed retirements are never restored by raising
-retention later.
+retention later. Applying a change that involves a retention floor (old or new)
+makes the root due for retention expiry. Expiry retirements change the root's
+mutation generation, so a preview created before them becomes stale
+(`revision_conflict`) and must be recreated.
 
 `POST /roots/{root}/entries/{entry}/hide` requires `delete` and a matching entry
 revision. It changes one visibility flag and its parent's revision atomically;

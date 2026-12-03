@@ -21,6 +21,7 @@ const scope = ref<PolicyScope>({ kind: "root", root_id: props.root.id });
 const effective = ref<EffectivePolicy | null>(null);
 const mode = ref<RetentionMode>("strict");
 const keep = ref(1);
+const floorDays = ref(0);
 const inherit = ref(false);
 const preview = ref<ChangePreview | null>(null);
 const versions = ref<PreviewVersion[]>([]);
@@ -31,7 +32,7 @@ const busy = ref(false);
 const error = ref("");
 const base = `/api/v1/roots/${segment(props.root.id)}`;
 let applyKey = "";
-watch([mode, keep, inherit, path], () => {
+watch([mode, keep, floorDays, inherit, path], () => {
   preview.value = null;
   acknowledge.value = false;
   versions.value = [];
@@ -72,6 +73,7 @@ async function load() {
   loadedPath.value = path.value;
   mode.value = effective.value.policy.mode;
   keep.value = effective.value.policy.keep_versions;
+  floorDays.value = effective.value.policy.min_superseded_days;
   inherit.value = false;
 }
 async function affected(more = false) {
@@ -109,7 +111,7 @@ async function createPreview() {
             policy: {
               mode: mode.value,
               keep_versions: keep.value,
-              min_superseded_days: 0,
+              min_superseded_days: floorDays.value,
             },
           };
     preview.value = await api<ChangePreview>(
@@ -200,9 +202,25 @@ onMounted(() => void run(load));
               max="9007199254740991"
               step="1"
               required
+              :disabled="busy" /></label
+          ><label
+            >Minimum days superseded before retirement<input
+              v-model.number="floorDays"
+              type="number"
+              min="0"
+              max="36500"
+              step="1"
+              required
               :disabled="busy"
           /></label>
         </div>
+        <p class="muted">
+          Older versions beyond the retained count are kept until they have been
+          replaced for this many days (0 retires them immediately). Held
+          versions still count toward quota and capacity, so uploads can be
+          refused while the root is full; they are retired automatically once
+          the period passes.
+        </p>
         <p>
           Policy changes may retire existing versions. Review their effects
           before applying.
@@ -219,8 +237,9 @@ onMounted(() => void run(load));
     <section v-if="preview" class="notice" aria-label="Policy preview">
       <h3>Policy preview · {{ preview.state }}</h3>
       <p>
-        Versions to retire: {{ preview.versions_to_retire }}. Versions losing
-        protection: {{ preview.versions_losing_protection }}. Estimated payload:
+        Versions to retire: {{ preview.versions_to_retire }}. Versions to retire
+        later: {{ preview.versions_deferred }}. Versions losing protection:
+        {{ preview.versions_losing_protection }}. Estimated payload:
         {{ bytes(preview.estimated_payload_bytes) }}.
       </p>
       <p class="muted">
@@ -247,7 +266,15 @@ onMounted(() => void run(load));
             <tbody>
               <tr v-for="version in versions" :key="version.version_id">
                 <td class="mono">{{ version.version_id }}</td>
-                <td>{{ version.retire ? "Retire" : "Lose protection" }}</td>
+                <td>
+                  {{
+                    version.retire
+                      ? "Retire"
+                      : version.deferred
+                        ? "Retire later"
+                        : "Lose protection"
+                  }}
+                </td>
               </tr>
             </tbody>
           </table>

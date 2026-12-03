@@ -166,6 +166,8 @@ Drafts carry existing entry IDs when preserving or renaming entries; creation ob
 
 Retention order uses server commit order. Client timestamps cannot reorder history or cause another version to be evicted.
 
+**Retention time floor.** `min_superseded_days` (0–36 500, default 0 = off) adds a minimum age to the count rule. A non-latest version is removed by keep-N rotation (strict) or relaxed admission pruning only when it is beyond the count rule *and* it stopped being latest at least that many days ago (one day is exactly 86 400 seconds on the database clock; the instant it was superseded is recorded once at publication and never changes). Latest content is always protected. Versions held only by the floor are retired later by an automatic per-root expiry job once the floor elapses, and every publication also rotates out that entry's beyond-count versions whose floor has already elapsed. Held versions count toward quota and capacity: if they fill a root, uploads fail with the existing `quota_exhausted`/`destination_capacity` errors and nothing stored is touched; waiting for the floor to elapse un-blocks the root once a flood of writes stops. Administrators bound the floor per root (`max_superseded_days` with the other policy constraints) and can raise quota, lower the floor through a reviewed policy change, or purge (explicit purge ignores the floor). Floor changes remain gated by `manage_policy`.
+
 Strict retention is a capacity and lifecycle policy, not legal WORM storage: separately authorized policy changes and explicit purges can remove history.
 
 ### 4.4 Policy changes

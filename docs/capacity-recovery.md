@@ -43,6 +43,11 @@ Both pin-versus-retirement orders serialize: a pin acquired first protects its
 graph; retirement first makes the version unavailable to new pins.
 
 Projected retained quota is the union after publication and keep-N rotation.
+Rotation and relaxed pruning never remove a version still inside its policy's
+retention floor; such history keeps its full charge until the system
+`retention_expiry` maintenance job retires it after the floor elapses and
+reclaims unreferenced copies under the same root ownership and exact-generation
+cleanup rules as other reclamation.
 Strict outgoing versions stay protected until successful publication. Admit
 new unique bytes only if the complete upload and expected outgoing/pinned
 obligations fit staging and every physical destination. Publication atomically

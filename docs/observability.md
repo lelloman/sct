@@ -17,7 +17,17 @@ Metrics include HTTP responses and response-header latency histograms, active
 requests, roots, operations, maintenance jobs, checkpoints, observed backend
 health, backup freshness, and aggregate allocation capacity/reserved/occupied/
 pending-cleanup bytes. Pending cleanup is a subset of occupied bytes; do not add
-it again. State labels have fixed enumerated values. HTTP labels use matched
+it again. Utilization is aggregate only: `sct_root_allocation_utilization_max_ratio`
+is the highest occupied/capacity ratio of any root's fullest allocation and
+`sct_roots_by_allocation_utilization{band}` counts roots per band (`below_80`,
+`80_to_95`, `at_least_95`). `sct_root_quota_utilization_max_ratio` and
+`sct_roots_by_quota_utilization{band}` compare each root's cached retained
+unique bytes with its quota; the cache is refreshed at publication, policy and
+purge job completion and retention expiry. `sct_root_quota_usage_stale_roots`
+counts roots without a cached value yet (not published since the upgrade), which
+are excluded from the quota bands. A root near 100% quota with a retention
+floor may be holding superseded versions until their floor elapses; per-root
+detail, including `quota_bytes`, is available from `GET /roots/{root}/usage`. State labels have fixed enumerated values. HTTP labels use matched
 route templates, normalized methods and status classes, never raw paths, query
 strings, account/root IDs, object digests or credential values. Response latency
 ends when headers are produced; it is not whole-download duration. HTTP counters

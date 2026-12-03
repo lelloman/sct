@@ -45,9 +45,11 @@ test("owner manages quota, previews retention and delegates only allowed access"
   expect(management.expected_upload_interval_seconds).toBe(3600);
   await page.getByRole("button", { name: "Retention", exact: true }).click();
   await page.getByLabel("Versions to retain").fill("1");
+  await page.getByLabel("Minimum days superseded before retirement").fill("0");
   await page.getByRole("button", { name: "Preview policy change" }).click();
   const preview = page.getByRole("region", { name: "Policy preview" });
   await expect(preview).toContainText("Versions to retire: 1");
+  await expect(preview).toContainText("Versions to retire later: 0");
   await expect(
     page.getByRole("button", { name: "Apply reviewed policy" }),
   ).toBeDisabled();

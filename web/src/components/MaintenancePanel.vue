@@ -10,6 +10,11 @@ import type {
 } from "../generated/api";
 import { api, errorMessage, segment } from "../api";
 const props = defineProps<{ rootId?: string; administrator: boolean }>();
+const kinds: Record<MaintenanceKind, string> = {
+  integrity_scan: "Integrity scan",
+  mirror_repair: "Mirror repair",
+  retention_expiry: "Retention expiry (automatic)",
+};
 const jobs = ref<MaintenanceJob[]>([]);
 const cursor = ref<CursorToken | null>(null);
 const root = ref(props.rootId ?? "");
@@ -141,7 +146,7 @@ onMounted(() => void run(() => load()));
         <tbody>
           <tr v-for="job in jobs" :key="job.id">
             <td class="mono">{{ job.id }}<br />{{ job.root_id }}</td>
-            <td>{{ job.kind }}</td>
+            <td>{{ kinds[job.kind] }}</td>
             <td>{{ job.state }}</td>
             <td>{{ job.processed }}</td>
             <td>

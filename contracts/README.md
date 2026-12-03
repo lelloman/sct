@@ -27,6 +27,9 @@ see [the normative immutable contract](../docs/immutable-format.md). M3 adds ato
 trees and acknowledged lifecycle operations. M4 adds account/delegated-root and
 admin management, durable maintenance, integrity, checkpoints, verified artifact
 streaming and observability. See [M4 contracts](../docs/m4-contracts.md).
+`RetentionPolicy.min_superseded_days` (`RetentionDays`, 0–36 500) is always
+serialized; requests from older clients may omit it and receive 0. Policy
+constraints accept an optional `max_superseded_days` (omitted means 36 500).
 
 The configured service requires a database and a valid writer lease. The frontend
 scaffold (without `SCT_CONFIG`) returns `404 unsupported_operation` for application

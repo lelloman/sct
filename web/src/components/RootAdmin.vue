@@ -31,6 +31,7 @@ const ceiling = ref(1000000);
 const minimum = ref(1);
 const maximum = ref(100);
 const relaxed = ref(false);
+const floorBound = ref(36500);
 const retained = ref(1);
 const busy = ref(false);
 const error = ref("");
@@ -72,6 +73,7 @@ async function edit(root: RootInspection) {
   minimum.value = management.value.min_versions;
   maximum.value = management.value.max_versions;
   relaxed.value = management.value.allow_relaxed;
+  floorBound.value = management.value.max_superseded_days;
 }
 function newRoot() {
   selected.value = null;
@@ -180,7 +182,7 @@ async function saveConstraints() {
         min_versions: minimum.value,
         max_versions: maximum.value,
         allow_relaxed: relaxed.value,
-        max_superseded_days: management.value!.max_superseded_days,
+        max_superseded_days: floorBound.value,
       },
     );
     await edit(root);
@@ -392,6 +394,14 @@ onMounted(() => void run(() => load()));
               type="number"
               :min="minimum"
               max="9007199254740991"
+              step="1"
+              required /></label
+          ><label
+            >Maximum days superseded before retirement<input
+              v-model.number="floorBound"
+              type="number"
+              min="0"
+              max="36500"
               step="1"
               required
           /></label>

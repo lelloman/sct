@@ -42,7 +42,9 @@ all destination pools are atomic. Capacity failures distinguish:
   insufficient. `destination_unavailable` denotes provider/access/timeout failure.
 
 If needed, admission can retire eligible older relaxed versions in the same root,
-oldest first. It protects latest versions, strict history and live read pins.
+oldest first. It protects latest versions, strict history, versions superseded
+more recently than their policy's retention floor (`min_superseded_days`) and
+live read pins.
 Shared chunks may prevent retirement from freeing bytes. Capacity is released
 only after exact-generation physical cleanup is confirmed. Irreducible limits
 are rejected before retirement. **Pruning is irreversible even if the upload is
@@ -50,7 +52,11 @@ later aborted or fails.** It never prunes unrelated roots.
 
 Publication requires all immutable objects to have verified required copies and
 rechecks authority, target and policy revisions. It atomically creates the new
-version, moves physical charges and applies keep-N rotation. Read-pinned outgoing
+version, records when the previous latest version was superseded, moves
+physical charges and applies keep-N rotation. Rotation counts the entry's
+retained versions newest-first and retires every beyond-count version whose
+retention floor has elapsed; younger ones stay until the retention expiry job
+retires them. Read-pinned outgoing
 copies can occupy staging until readers finish. The previous latest version stays
 published on pre-commit failure. Commit receipts survive pruning and support exact
 idempotent retries without resurrecting old versions.
