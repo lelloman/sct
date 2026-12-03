@@ -102,6 +102,9 @@ dto! {
         pub state: LifecycleState,
         pub versions_to_retire: ByteCount,
         pub versions_losing_protection: ByteCount,
+        /// Beyond the proposed count rule but kept until their retention floor
+        /// elapses; the expiry job retires them later. Disjoint from the others.
+        pub versions_deferred: ByteCount,
         pub estimated_payload_bytes: ByteCount,
         pub expires_at_ms: TimestampMs,
         pub change: PolicyChange,
@@ -117,6 +120,7 @@ dto! {
         pub entry_id: EntryId,
         pub retire: bool,
         pub loses_protection: bool,
+        pub deferred: bool,
     }
     pub struct PreviewVersionPage {
         pub versions: Vec<PreviewVersion>,

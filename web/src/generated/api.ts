@@ -125,7 +125,12 @@ export type Capability = "list_read" | "write" | "manage_policy" | "delete" | "p
 
 export type CapacityRecovery = "confirmed" | "delayed" | "unknown";
 
-export type ChangePreview = { id: PreviewId, root_id: RootId, root_revision: Revision, state: LifecycleState, versions_to_retire: ByteCount, versions_losing_protection: ByteCount, estimated_payload_bytes: ByteCount, expires_at_ms: TimestampMs, change: PolicyChange, };
+export type ChangePreview = { id: PreviewId, root_id: RootId, root_revision: Revision, state: LifecycleState, versions_to_retire: ByteCount, versions_losing_protection: ByteCount, 
+/**
+ * Beyond the proposed count rule but kept until their retention floor
+ * elapses; the expiry job retires them later. Disjoint from the others.
+ */
+versions_deferred: ByteCount, estimated_payload_bytes: ByteCount, expires_at_ms: TimestampMs, change: PolicyChange, };
 
 export type CheckpointDescriptor = { format: number, checkpoint_id: OperationId, generation_watermark: ByteCount, catalog_digest: ChunkDigest, inventory_digest: ChunkDigest, package_state: RecoveryPackageState, storage_format_version: number, };
 
@@ -334,7 +339,7 @@ export type PreviewId = string & { readonly __brand: "PreviewId" };
 
 export type PreviewPolicyRequest = { scope: PolicyScope, expected_revision: Revision, proposed: RetentionPolicy, };
 
-export type PreviewVersion = { version_id: VersionId, entry_id: EntryId, retire: boolean, loses_protection: boolean, };
+export type PreviewVersion = { version_id: VersionId, entry_id: EntryId, retire: boolean, loses_protection: boolean, deferred: boolean, };
 
 export type PreviewVersionPage = { versions: Array<PreviewVersion>, next_cursor: CursorToken | null, };
 

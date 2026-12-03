@@ -3,7 +3,7 @@ use crate::{
     content_catalog::lock_content_root,
     error::{Error, Result, require},
     operations::check_fence,
-    policy::effective,
+    policy::{AGE, age, effective, protected},
     roots::json,
     transfer_io::TransferEngine,
     upload::Session,
@@ -167,7 +167,11 @@ impl TransferEngine {
             .await?;
         if s.admission == AdmissionState::Planning {
             if let Some(entry_id) = s.replaced_entry() {
-                sqlx::query("INSERT INTO transfer_retire(root_id,session_id,version_id,reason) SELECT root_id,$2,id,'rotation' FROM file_versions WHERE root_id=$1 AND entry_id=$3 AND NOT retired ORDER BY sequence DESC OFFSET $4 ON CONFLICT DO NOTHING").bind(&s.root).bind(&s.id).bind(entry_id.as_str()).bind((policy.policy.keep_versions.get()-1) as i64).execute(&mut *tx).await?;
+                // Ordinals are counted before the floor filter so protected history
+                // never shifts the count rule. Every beyond-count version of this
+                // entry whose floor has elapsed rotates out here, not only the
+                // outgoing one; the current latest is never yet superseded.
+                sqlx::query("INSERT INTO transfer_retire(root_id,session_id,version_id,reason) SELECT root_id,$2,id,'rotation' FROM (SELECT root_id,id,superseded_at,row_number() OVER (ORDER BY sequence DESC)-1 AS ord FROM file_versions WHERE root_id=$1 AND entry_id=$3 AND NOT retired) v WHERE ord>=$4 AND retention_floor_elapsed(superseded_at,$5) ON CONFLICT DO NOTHING").bind(&s.root).bind(&s.id).bind(entry_id.as_str()).bind((policy.policy.keep_versions.get()-1) as i64).bind(policy.policy.min_superseded_days.get() as i64).execute(&mut *tx).await?;
             }
             sqlx::query("UPDATE operations SET phase='admission' WHERE id=$1")
                 .bind(&s.fence.id)
@@ -208,7 +212,7 @@ impl TransferEngine {
                 .unwrap_or("0")
                 .parse::<i64>()
                 .map_err(|_| Error(ErrorCode::InternalError))?;
-            let candidates=sqlx::query("SELECT v.id,v.entry_id,v.sequence FROM file_versions v WHERE v.root_id=$1 AND NOT v.retired AND v.sequence>$2 AND EXISTS(SELECT 1 FROM file_versions newer WHERE newer.entry_id=v.entry_id AND NOT newer.retired AND newer.sequence>v.sequence) AND NOT EXISTS(SELECT 1 FROM read_pins p WHERE p.version_id=v.id AND p.expires_at>clock_timestamp()) ORDER BY v.sequence LIMIT 64").bind(&s.root).bind(after).fetch_all(&mut *tx).await?;
+            let candidates=sqlx::query(&format!("SELECT v.id,v.entry_id,v.sequence,{AGE} FROM file_versions v WHERE v.root_id=$1 AND NOT v.retired AND v.sequence>$2 AND EXISTS(SELECT 1 FROM file_versions newer WHERE newer.entry_id=v.entry_id AND NOT newer.retired AND newer.sequence>v.sequence) AND NOT EXISTS(SELECT 1 FROM read_pins p WHERE p.version_id=v.id AND p.expires_at>clock_timestamp()) ORDER BY v.sequence LIMIT 64")).bind(&s.root).bind(after).fetch_all(&mut *tx).await?;
             if candidates.is_empty() {
                 return Err(fit.unwrap_err());
             }
@@ -219,15 +223,16 @@ impl TransferEngine {
                     .bind(sequence.to_string())
                     .execute(&mut *tx)
                     .await?;
-                if effective(
+                let policy = effective(
                     &mut tx,
                     &s.root,
                     Some(&candidate.get::<String, _>("entry_id")),
                 )
                 .await?
-                .policy
-                .mode
-                    != RetentionMode::Relaxed
+                .policy;
+                // A newer version exists, so the candidate's ordinal is at least 1.
+                if policy.mode != RetentionMode::Relaxed
+                    || protected(&policy, 1, age(candidate.get("age")))
                 {
                     continue;
                 }
@@ -263,15 +268,14 @@ impl TransferEngine {
         authorize(&mut tx, actor, root.as_str(), Capability::Write).await?;
         check_fence(&mut tx, &s.fence, self.writer.epoch).await?;
         s.check_target(&mut tx, actor).await?;
-        let rows=sqlx::query("SELECT r.version_id,v.entry_id FROM transfer_retire r JOIN file_versions v ON v.id=r.version_id WHERE r.session_id=$1 AND r.reason='admission' AND NOT r.applied ORDER BY v.sequence LIMIT 64").bind(&s.id).fetch_all(&mut *tx).await?;
+        let rows=sqlx::query(&format!("SELECT r.version_id,v.entry_id,{AGE} FROM transfer_retire r JOIN file_versions v ON v.id=r.version_id WHERE r.session_id=$1 AND r.reason='admission' AND NOT r.applied ORDER BY v.sequence LIMIT 64")).bind(&s.id).fetch_all(&mut *tx).await?;
         for r in rows {
             let version: String = r.get("version_id");
+            let policy = effective(&mut tx, &s.root, Some(&r.get::<String, _>("entry_id")))
+                .await?
+                .policy;
             require(
-                effective(&mut tx, &s.root, Some(&r.get::<String, _>("entry_id")))
-                    .await?
-                    .policy
-                    .mode
-                    == RetentionMode::Relaxed,
+                policy.mode == RetentionMode::Relaxed && !protected(&policy, 1, age(r.get("age"))),
                 ErrorCode::RevisionConflict,
             )?;
             let protected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM entries WHERE current_version_id=$1) OR EXISTS(SELECT 1 FROM read_pins WHERE version_id=$1 AND expires_at>clock_timestamp())").bind(&version).fetch_one(&mut *tx).await?;

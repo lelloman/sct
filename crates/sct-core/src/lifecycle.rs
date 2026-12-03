@@ -95,6 +95,22 @@ pub(crate) async fn apply_policy(
     Ok(())
 }
 
+/// Whether the scope's current or proposed policy has a retention floor.
+async fn retention_floor_involved(
+    db: &mut PgConnection,
+    root: &str,
+    change: &PolicyChange,
+) -> Result<bool> {
+    let proposed = crate::policy_preview::validate_change(db, root, change).await?;
+    let entry = match change {
+        PolicyChange::Set { scope, .. } | PolicyChange::Inherit { scope, .. } => {
+            crate::policy::scope_parts(scope).1.cloned()
+        }
+        PolicyChange::Move { entry_id, .. } => Some(entry_id.clone()),
+    };
+    let old = crate::policy::effective(db, root, entry.as_ref().map(EntryId::as_str)).await?;
+    Ok(proposed.min_superseded_days.get() > 0 || old.policy.min_superseded_days.get() > 0)
+}
 impl TransferEngine {
     pub async fn apply_change(
         &self,
@@ -138,7 +154,15 @@ impl TransferEngine {
             .bind(&operation).bind(root.as_str()).bind(&actor.principal).bind(self.writer.epoch).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO lifecycle_jobs(operation_id,root_id,principal_id,run_principal_id,credential_id,key,request,preview_id,state,phase,total) VALUES($1,$2,$3,$3,$4,$5,$6,$7,'applying','retiring',$8)")
             .bind(&operation).bind(root.as_str()).bind(&actor.principal).bind(&actor.credential).bind(request.idempotency_key.as_str()).bind(json(request)?).bind(request.preview_id.as_str()).bind(preview.get::<i64,_>("retire_count")).execute(&mut *tx).await?;
+        let floor = retention_floor_involved(&mut tx, root.as_str(), &captured.change).await?;
         apply_policy(&mut tx, root.as_str(), &captured.change).await?;
+        if floor {
+            // The expiry job re-evaluates the whole root under the new policy.
+            sqlx::query("UPDATE roots SET retention_due_at=clock_timestamp() WHERE id=$1")
+                .bind(root.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("UPDATE change_previews SET state='applying' WHERE id=$1")
             .bind(request.preview_id.as_str())
             .execute(&mut *tx)

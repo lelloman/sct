@@ -38,7 +38,7 @@ impl TransferEngine {
             ErrorCode::InvalidRequest,
         )?;
         check_fence(&mut tx, &s.fence, self.writer.epoch).await?;
-        s.check_target(&mut tx, actor).await?;
+        let policy = s.check_target(&mut tx, actor).await?.policy;
         let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.session_id=$1 AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available'))").bind(&s.id).fetch_one(&mut *tx).await?;
         require(!missing, ErrorCode::IntegrityFailure)?;
         let sql = format!(
@@ -136,6 +136,12 @@ impl TransferEngine {
             .bind(&s.id)
             .execute(&mut *tx)
             .await?;
+        // History kept beyond the count rule only by the floor becomes due for
+        // the expiry job at its earliest floor instant.
+        if policy.min_superseded_days.get() > 0 {
+            sqlx::query("UPDATE roots SET retention_due_at=LEAST(retention_due_at,(SELECT min(superseded_at) FROM (SELECT superseded_at,row_number() OVER (ORDER BY sequence DESC)-1 AS ord FROM file_versions WHERE root_id=$1 AND entry_id=$2 AND NOT retired) v WHERE ord>=$3)+make_interval(secs=>$4*86400)) WHERE id=$1")
+                .bind(&s.root).bind(&entry).bind(policy.keep_versions.get() as i64).bind(policy.min_superseded_days.get() as i64).execute(&mut *tx).await?;
+        }
         let receipt = CommitReceipt {
             version_id: version.parse()?,
             manifest_id: manifest.parse()?,

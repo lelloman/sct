@@ -1538,6 +1538,10 @@
           "state": {
             "$ref": "#/components/schemas/LifecycleState"
           },
+          "versions_deferred": {
+            "$ref": "#/components/schemas/ByteCount",
+            "description": "Beyond the proposed count rule but kept until their retention floor\nelapses; the expiry job retires them later. Disjoint from the others."
+          },
           "versions_losing_protection": {
             "$ref": "#/components/schemas/ByteCount"
           },
@@ -1552,6 +1556,7 @@
           "state",
           "versions_to_retire",
           "versions_losing_protection",
+          "versions_deferred",
           "estimated_payload_bytes",
           "expires_at_ms",
           "change"
@@ -4143,6 +4148,9 @@
       "PreviewVersion": {
         "additionalProperties": false,
         "properties": {
+          "deferred": {
+            "type": "boolean"
+          },
           "entry_id": {
             "$ref": "#/components/schemas/EntryId"
           },
@@ -4160,7 +4168,8 @@
           "version_id",
           "entry_id",
           "retire",
-          "loses_protection"
+          "loses_protection",
+          "deferred"
         ],
         "type": "object"
       },

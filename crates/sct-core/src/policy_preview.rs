@@ -4,7 +4,9 @@ use crate::{
     content_catalog::lock_content_root,
     error::{Error, Result, id, require},
     lease::Writer,
-    policy::{AGE, age, effective, protected, rotatable, scope_parts},
+    policy::{
+        AGE, age, count_protected, effective, floor_protected, protected, rotatable, scope_parts,
+    },
     roots::{json, root_row},
 };
 use sct_protocol::*;
@@ -126,6 +128,7 @@ fn inspect(row: &PgRow) -> Result<ChangePreview> {
         state: serde_json::from_value(json(&row.get::<String, _>("state"))?)?,
         versions_to_retire: (row.get::<i64, _>("retire_count") as u64).try_into()?,
         versions_losing_protection: (row.get::<i64, _>("loss_count") as u64).try_into()?,
+        versions_deferred: (row.get::<i64, _>("deferred_count") as u64).try_into()?,
         estimated_payload_bytes: (row.get::<i64, _>("estimated_bytes") as u64).try_into()?,
         expires_at_ms: (row.get::<i64, _>("expires_ms") as u64).try_into()?,
         change: request.change,
@@ -250,6 +253,7 @@ impl Writer {
             .bind(root.as_str()).bind(&last_entry).bind(last_sequence).fetch_all(&mut *tx).await?;
         let mut retire_count = 0i64;
         let mut loss_count = 0i64;
+        let mut deferred_count = 0i64;
         let mut bytes = 0u64;
         for version in &rows {
             let entry: String = version.get("entry_id");
@@ -261,25 +265,34 @@ impl Writer {
                 continue;
             }
             let age = age(version.get("age"));
+            // Flags are disjoint: retire now, retire later (count protection ends
+            // but the proposed floor still holds), or lose protection.
             let retire = rotatable(&proposed, ordinal, age);
+            let deferred = !retire
+                && ordinal >= proposed.keep_versions.get()
+                && floor_protected(&proposed, ordinal, age)
+                && count_protected(&old.policy, ordinal);
             let loses = !retire
+                && !deferred
                 && protected(&old.policy, ordinal, age)
                 && !protected(&proposed, ordinal, age);
-            if retire || loses {
-                sqlx::query("INSERT INTO preview_versions(root_id,preview_id,version_id,retire,loses_protection) VALUES($1,$2,$3,$4,$5)")
-                    .bind(root.as_str()).bind(preview.as_str()).bind(version.get::<String,_>("id")).bind(retire).bind(loses).execute(&mut *tx).await?;
+            if retire || loses || deferred {
+                sqlx::query("INSERT INTO preview_versions(root_id,preview_id,version_id,retire,loses_protection,deferred) VALUES($1,$2,$3,$4,$5,$6)")
+                    .bind(root.as_str()).bind(preview.as_str()).bind(version.get::<String,_>("id")).bind(retire).bind(loses).bind(deferred).execute(&mut *tx).await?;
                 if retire {
                     retire_count += 1;
                     bytes = bytes
                         .saturating_add(version.get::<i64, _>("length") as u64)
                         .min(MAX_SAFE_INTEGER);
+                } else if deferred {
+                    deferred_count += 1;
                 } else {
                     loss_count += 1;
                 }
             }
         }
-        sqlx::query("UPDATE change_previews SET state=$2,cursor=$3,processed=processed+$4,retire_count=retire_count+$5,loss_count=loss_count+$6,estimated_bytes=LEAST(9007199254740991,estimated_bytes::numeric+$7::bigint)::bigint WHERE id=$1")
-            .bind(preview.as_str()).bind(if rows.len()<64 {"ready"}else{"planning"}).bind(serde_json::to_string(&(last_entry,last_sequence,ordinal))?).bind(rows.len() as i64).bind(retire_count).bind(loss_count).bind(bytes as i64).execute(&mut *tx).await?;
+        sqlx::query("UPDATE change_previews SET state=$2,cursor=$3,processed=processed+$4,retire_count=retire_count+$5,loss_count=loss_count+$6,estimated_bytes=LEAST(9007199254740991,estimated_bytes::numeric+$7::bigint)::bigint,deferred_count=deferred_count+$8 WHERE id=$1")
+            .bind(preview.as_str()).bind(if rows.len()<64 {"ready"}else{"planning"}).bind(serde_json::to_string(&(last_entry,last_sequence,ordinal))?).bind(rows.len() as i64).bind(retire_count).bind(loss_count).bind(bytes as i64).bind(deferred_count).execute(&mut *tx).await?;
         let result = inspect(&load(&mut tx, root.as_str(), preview.as_str()).await?)?;
         tx.commit().await?;
         Ok(result)
@@ -316,6 +329,7 @@ impl Writer {
                     entry_id: r.get::<String, _>("entry_id").parse()?,
                     retire: r.get("retire"),
                     loses_protection: r.get("loses_protection"),
+                    deferred: r.get("deferred"),
                 })
             })
             .collect::<Result<_>>()?;
