@@ -40,7 +40,11 @@ impl simple_server::extract::IntoRejectionResponse for ApiError {
         let status =
             StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = ErrorResponse::new(request_id.parse().unwrap(), self.0.clone());
-        let retry = matches!(body.retry, RetryGuidance::After { .. });
+        // Retry-After in whole seconds, rounded up, matching the envelope's delay.
+        let retry_after = match &body.retry {
+            RetryGuidance::After { delay_ms } => Some(delay_ms.get().div_ceil(1000).max(1)),
+            _ => None,
+        };
         let mut response = simple_server::web::http::Response::new(
             serde_json::to_vec(&body).expect("protocol error serializes"),
         );
@@ -57,10 +61,10 @@ impl simple_server::extract::IntoRejectionResponse for ApiError {
             "no-store".parse().unwrap(),
         );
         response.extensions_mut().insert(self.0);
-        if retry {
+        if let Some(seconds) = retry_after {
             response
                 .headers_mut()
-                .insert(header::RETRY_AFTER, "1".parse().unwrap());
+                .insert(header::RETRY_AFTER, seconds.to_string().parse().unwrap());
         }
         response.into()
     }

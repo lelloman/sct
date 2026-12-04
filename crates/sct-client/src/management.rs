@@ -329,6 +329,23 @@ impl Client {
         )
         .await
     }
+    /// The storage wake schedule; any authenticated principal may read it.
+    pub async fn wake_schedule(&self) -> Result<WakeSchedule, Error> {
+        self.request(Method::GET, "/api/v1/wake-schedule", vec![], None)
+            .await
+    }
+    pub async fn update_wake_schedule(
+        &self,
+        request: &UpdateWakeScheduleRequest,
+    ) -> Result<WakeSchedule, Error> {
+        self.request(
+            Method::PUT,
+            "/api/v1/admin/wake-schedule",
+            vec![],
+            Some(serde_json::to_value(request).expect("wire DTO")),
+        )
+        .await
+    }
     pub async fn root_usage(&self, root: &RootId) -> Result<RootCapacityUsage, Error> {
         self.request(
             Method::GET,

@@ -65,6 +65,7 @@ mod purge;
 mod management;
 
 mod storage_management;
+mod wake_schedule;
 
 mod inspection;
 

@@ -18,6 +18,7 @@ pub struct Client {
     http: reqwest::Client,
     origin: reqwest::Url,
     token: Option<String>,
+    deferrable: bool,
 }
 
 impl Client {
@@ -42,7 +43,15 @@ impl Client {
             http,
             origin,
             token: None,
+            deferrable: false,
         })
+    }
+    /// Mark every request as deferrable (scheduled, non-interactive work). While
+    /// the storage sleeps outside its wake window, requests then fail with
+    /// [`Error::deferred_for`] instead of waking it.
+    pub fn deferrable(mut self) -> Self {
+        self.deferrable = true;
+        self
     }
 
     /// Check process liveness; this does not imply storage readiness.
@@ -103,6 +112,30 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// The server's retry delay, when its error carries one.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Server(response) => match &response.retry {
+                protocol::RetryGuidance::After { delay_ms } => {
+                    Some(Duration::from_millis(delay_ms.get()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// For a deferrable client: the storage is asleep, and this is how long
+    /// until its wake window opens. Retry then; it is not a failure.
+    pub fn deferred_for(&self) -> Option<Duration> {
+        match self {
+            Self::Server(response) if response.code == protocol::ErrorCode::StorageDeferred => {
+                self.retry_after()
+            }
+            _ => None,
+        }
+    }
+}
 impl Client {
     pub fn with_token(mut self, token: String) -> Result<Self, &'static str> {
         if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -136,6 +169,9 @@ impl Client {
             .request(method, url)
             .query(&query)
             .headers(headers);
+        if self.deferrable {
+            request = request.header(protocol::DEFERRABLE_HEADER, "1");
+        }
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
