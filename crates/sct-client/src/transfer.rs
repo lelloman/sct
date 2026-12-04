@@ -306,7 +306,10 @@ impl Client {
     pub(crate) fn raw(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let mut url = self.origin.clone();
         url.set_path(path);
-        let request = self.http.request(method, url);
+        let mut request = self.http.request(method, url);
+        if self.deferrable {
+            request = request.header(crate::protocol::DEFERRABLE_HEADER, "1");
+        }
         if let Some(token) = &self.token {
             request.bearer_auth(token)
         } else {

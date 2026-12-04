@@ -120,6 +120,12 @@ pub const TREE_OPERATIONS: &[&str] = &[
 ];
 
 /// Implemented human-management operations (M4).
+/// Request header (value `1`) marking a request that may wait for the storage's
+/// wake window, such as a scheduled backup. While the storage sleeps outside
+/// the window, the storage gateway answers it with `storage_deferred` and the
+/// delay until the window opens instead of waking the storage.
+pub const DEFERRABLE_HEADER: &str = "x-sct-deferrable";
+
 pub const MANAGEMENT_OPERATIONS: &[&str] = &[
     "list_archive_collections",
     "create_archive_collection",
@@ -166,6 +172,8 @@ pub const MANAGEMENT_OPERATIONS: &[&str] = &[
     "list_root_audit",
     "list_jobs",
     "list_audit",
+    "inspect_wake_schedule",
+    "update_wake_schedule",
     "list_backends",
     "configure_backend",
     "backend_configuration",

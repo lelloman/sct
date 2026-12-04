@@ -26,6 +26,21 @@ enumeration! {
     pub enum RecoveryPackageState { CatalogOnly, PayloadVerified }
 }
 dto! {
+    /// A daily period when deferrable requests may wake the storage. UTC, so
+    /// it never shifts with a server's time zone; clients show it in local time.
+    pub struct WakeWindow {
+        pub start_minute_utc: MinuteOfDay,
+        pub duration_minutes: WindowMinutes,
+    }
+    /// Without a window, every request wakes the storage, deferrable or not.
+    pub struct WakeSchedule {
+        pub revision: Revision,
+        pub window: Option<WakeWindow>,
+    }
+    pub struct UpdateWakeScheduleRequest {
+        pub expected_revision: Revision,
+        pub window: Option<WakeWindow>,
+    }
     pub struct BrowserLoginOptions { pub oidc_enabled: bool }
     pub struct AccountInspection {
         pub principal_id: PrincipalId,

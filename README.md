@@ -129,6 +129,7 @@ repository is needed.
 - [Implementation prerequisites from the readiness review](docs/implementation-readiness.md)
 - [Approved icon and shared palette](docs/branding.md)
 - [Protocol contracts, generation and wire conventions](contracts/README.md)
+- [Storage wake window for deferrable clients](docs/wake-window.md)
 
 Next: complete M5 release qualification. The [extensive test campaign](docs/extensive-qualification.md)
 covers crashes, faults and scale; M1–M4 tasks are implemented;

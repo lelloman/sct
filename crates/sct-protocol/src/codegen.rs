@@ -88,6 +88,11 @@ fn register_types(
         AllocationManagement,
         UpdatePoolRequest,
         ResizeAllocationRequest,
+        MinuteOfDay,
+        WindowMinutes,
+        WakeWindow,
+        WakeSchedule,
+        UpdateWakeScheduleRequest,
         ConfigureBackendRequest,
         BackendConfiguration,
         BackendPage,
@@ -905,6 +910,22 @@ pub fn operations() -> Vec<Value> {
         "ExpectedRevision",
         None::<&str>,
         "M1"
+    );
+    op!(
+        "inspect_wake_schedule",
+        "GET",
+        "/wake-schedule",
+        None::<&str>,
+        "WakeSchedule",
+        "M4"
+    );
+    op!(
+        "update_wake_schedule",
+        "PUT",
+        "/admin/wake-schedule",
+        "UpdateWakeScheduleRequest",
+        "WakeSchedule",
+        "M4"
     );
     op!(
         "list_backends",

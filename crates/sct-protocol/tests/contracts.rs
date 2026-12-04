@@ -32,7 +32,9 @@ fn decode(schema: &str, data: Value) -> Result<Value, serde_json::Error> {
         VersionCount,
         ChunkDigest,
         CursorToken,
-        RenameEntryRequest
+        RenameEntryRequest,
+        WakeSchedule,
+        UpdateWakeScheduleRequest
     )
 }
 

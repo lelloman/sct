@@ -277,6 +277,50 @@
         ],
         "media_capacity_bytes": 25000000000
       }
+    },
+    {
+      "name": "wake schedule with a two-hour window from 01:00 UTC",
+      "schema": "WakeSchedule",
+      "data": {
+        "revision": "r1",
+        "window": {
+          "start_minute_utc": 60,
+          "duration_minutes": 120
+        }
+      }
+    },
+    {
+      "name": "wake schedule without a window",
+      "schema": "WakeSchedule",
+      "data": {
+        "revision": "r1",
+        "window": null
+      }
+    },
+    {
+      "name": "window that wraps past midnight",
+      "schema": "UpdateWakeScheduleRequest",
+      "data": {
+        "expected_revision": "r1",
+        "window": {
+          "start_minute_utc": 1380,
+          "duration_minutes": 240
+        }
+      }
+    },
+    {
+      "name": "deferred until the wake window",
+      "schema": "ErrorResponse",
+      "data": {
+        "request_id": "req-1",
+        "code": "storage_deferred",
+        "message": "Storage is asleep until its next wake window; retry after the indicated delay.",
+        "retry": {
+          "kind": "after",
+          "delay_ms": 3600000
+        },
+        "details": null
+      }
     }
   ],
   "invalid": [
@@ -538,6 +582,46 @@
         "mode": "strict",
         "keep_versions": 1,
         "min_superseded_days": "30"
+      }
+    },
+    {
+      "name": "window starts after 23:59",
+      "schema": "WakeSchedule",
+      "data": {
+        "revision": "r1",
+        "window": {
+          "start_minute_utc": 1440,
+          "duration_minutes": 60
+        }
+      }
+    },
+    {
+      "name": "empty window",
+      "schema": "WakeSchedule",
+      "data": {
+        "revision": "r1",
+        "window": {
+          "start_minute_utc": 0,
+          "duration_minutes": 0
+        }
+      }
+    },
+    {
+      "name": "window longer than a day",
+      "schema": "UpdateWakeScheduleRequest",
+      "data": {
+        "expected_revision": "r1",
+        "window": {
+          "start_minute_utc": 0,
+          "duration_minutes": 1441
+        }
+      }
+    },
+    {
+      "name": "wake schedule update without a revision",
+      "schema": "UpdateWakeScheduleRequest",
+      "data": {
+        "window": null
       }
     }
   ]

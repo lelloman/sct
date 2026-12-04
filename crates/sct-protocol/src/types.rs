@@ -44,6 +44,9 @@ pub enum ErrorCode {
     ArchiveReconciliationRequired,
     IntegrityFailure,
     RateLimited,
+    /// The storage is asleep and the request was marked deferrable: retry after
+    /// the delay, when the next wake window opens.
+    StorageDeferred,
     InternalError,
 }
 
@@ -696,6 +699,7 @@ impl ErrorCode {
             Self::UploadExpired => 410,
             Self::IntegrityFailure => 502,
             Self::RateLimited => 429,
+            Self::StorageDeferred => 503,
             Self::InternalError => 500,
         }
     }
@@ -735,6 +739,9 @@ impl ErrorCode {
             Self::UploadExpired => "The upload session has expired.",
             Self::IntegrityFailure => "Content verification failed.",
             Self::RateLimited => "Too many requests; retry later.",
+            Self::StorageDeferred => {
+                "Storage is asleep until its next wake window; retry after the indicated delay."
+            }
             Self::InternalError => "The operation failed.",
         }
     }

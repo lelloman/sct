@@ -230,7 +230,7 @@ export type EntryName = string & { readonly __brand: "EntryName" };
 
 export type EntryPage = { directory_id: EntryId, directory_revision: Revision, items: Array<EntryInspection>, next_cursor: DirectoryCursor | null, };
 
-export type ErrorCode = "unauthorized" | "forbidden" | "not_found" | "unsupported_operation" | "invalid_request" | "invalid_path" | "invalid_manifest" | "revision_conflict" | "idempotency_conflict" | "cursor_refresh_required" | "root_busy" | "policy_transition" | "quota_exhausted" | "staging_exhausted" | "destination_capacity" | "destination_unavailable" | "upload_expired" | "archive_busy" | "archive_resource_limit" | "archive_media_unavailable" | "archive_expired" | "archive_metadata_too_large" | "archive_artifact_unavailable" | "archive_reconciliation_required" | "integrity_failure" | "rate_limited" | "internal_error";
+export type ErrorCode = "unauthorized" | "forbidden" | "not_found" | "unsupported_operation" | "invalid_request" | "invalid_path" | "invalid_manifest" | "revision_conflict" | "idempotency_conflict" | "cursor_refresh_required" | "root_busy" | "policy_transition" | "quota_exhausted" | "staging_exhausted" | "destination_capacity" | "destination_unavailable" | "upload_expired" | "archive_busy" | "archive_resource_limit" | "archive_media_unavailable" | "archive_expired" | "archive_metadata_too_large" | "archive_artifact_unavailable" | "archive_reconciliation_required" | "integrity_failure" | "rate_limited" | "storage_deferred" | "internal_error";
 
 export type ErrorDetails = { "kind": "capacity", required_bytes: ByteCount, available_bytes: ByteCount | null, } | { "kind": "busy", root_id: RootId, operation_id: OperationId, } | { "kind": "stale_revision", scope: RevisionScope, current_revision: Revision, };
 
@@ -293,6 +293,8 @@ export type ManifestId = string & { readonly __brand: "ManifestId" };
 export type ManifestPage = { "kind": "chunks", format: number, chunks: Array<ChunkReference>, } | { "kind": "branch", format: number, height: number, pages: Array<PageReference>, };
 
 export type Milliseconds = number;
+
+export type MinuteOfDay = number;
 
 export type MissingChunkPage = { chunks: Array<ChunkReference>, next_cursor: CursorToken | null, };
 
@@ -454,6 +456,8 @@ export type UpdateRootManagementRequest = { expected_revision: Revision, display
 
 export type UpdateRootRequest = { expected_revision: Revision, display_name: EntryName, state: RootState, placement: Placement, quota_bytes: ByteCount, };
 
+export type UpdateWakeScheduleRequest = { expected_revision: Revision, window: WakeWindow | null, };
+
 export type UploadId = string & { readonly __brand: "UploadId" };
 
 export type UploadInspection = { id: UploadId, root_id: RootId, operation_id: OperationId, state: SessionState, expires_at_ms: TimestampMs, copies: Array<CopyProgress>, result: CommitReceipt | null, };
@@ -465,3 +469,9 @@ export type VersionId = string & { readonly __brand: "VersionId" };
 export type VersionPage = { versions: Array<FileVersion>, next_cursor: CursorToken | null, };
 
 export type VersioningMode = "independent_files" | "atomic_directory";
+
+export type WakeSchedule = { revision: Revision, window: WakeWindow | null, };
+
+export type WakeWindow = { start_minute_utc: MinuteOfDay, duration_minutes: WindowMinutes, };
+
+export type WindowMinutes = number;

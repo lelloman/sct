@@ -2739,36 +2739,45 @@
         "type": "object"
       },
       "ErrorCode": {
-        "enum": [
-          "unauthorized",
-          "forbidden",
-          "not_found",
-          "unsupported_operation",
-          "invalid_request",
-          "invalid_path",
-          "invalid_manifest",
-          "revision_conflict",
-          "idempotency_conflict",
-          "cursor_refresh_required",
-          "root_busy",
-          "policy_transition",
-          "quota_exhausted",
-          "staging_exhausted",
-          "destination_capacity",
-          "destination_unavailable",
-          "upload_expired",
-          "archive_busy",
-          "archive_resource_limit",
-          "archive_media_unavailable",
-          "archive_expired",
-          "archive_metadata_too_large",
-          "archive_artifact_unavailable",
-          "archive_reconciliation_required",
-          "integrity_failure",
-          "rate_limited",
-          "internal_error"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "unauthorized",
+              "forbidden",
+              "not_found",
+              "unsupported_operation",
+              "invalid_request",
+              "invalid_path",
+              "invalid_manifest",
+              "revision_conflict",
+              "idempotency_conflict",
+              "cursor_refresh_required",
+              "root_busy",
+              "policy_transition",
+              "quota_exhausted",
+              "staging_exhausted",
+              "destination_capacity",
+              "destination_unavailable",
+              "upload_expired",
+              "archive_busy",
+              "archive_resource_limit",
+              "archive_media_unavailable",
+              "archive_expired",
+              "archive_metadata_too_large",
+              "archive_artifact_unavailable",
+              "archive_reconciliation_required",
+              "integrity_failure",
+              "rate_limited",
+              "internal_error"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "storage_deferred",
+            "description": "The storage is asleep and the request was marked deferrable: retry after\nthe delay, when the next wake window opens.",
+            "type": "string"
+          }
+        ]
       },
       "ErrorDetails": {
         "description": "Include only details the caller is authorized to inspect.",
@@ -3627,6 +3636,12 @@
         "format": "uint64",
         "maximum": 86400000,
         "minimum": 1,
+        "type": "integer"
+      },
+      "MinuteOfDay": {
+        "format": "uint64",
+        "maximum": 1439,
+        "minimum": 0,
         "type": "integer"
       },
       "MissingChunkPage": {
@@ -5518,6 +5533,28 @@
         ],
         "type": "object"
       },
+      "UpdateWakeScheduleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "$ref": "#/components/schemas/Revision"
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "type": "object"
+      },
       "UploadId": {
         "maxLength": 128,
         "minLength": 1,
@@ -5613,6 +5650,52 @@
           "atomic_directory"
         ],
         "type": "string"
+      },
+      "WakeSchedule": {
+        "additionalProperties": false,
+        "description": "Without a window, every request wakes the storage, deferrable or not.",
+        "properties": {
+          "revision": {
+            "$ref": "#/components/schemas/Revision"
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
+      "WakeWindow": {
+        "additionalProperties": false,
+        "description": "A daily period when deferrable requests may wake the storage. UTC, so\nit never shifts with a server's time zone; clients show it in local time.",
+        "properties": {
+          "duration_minutes": {
+            "$ref": "#/components/schemas/WindowMinutes"
+          },
+          "start_minute_utc": {
+            "$ref": "#/components/schemas/MinuteOfDay"
+          }
+        },
+        "required": [
+          "start_minute_utc",
+          "duration_minutes"
+        ],
+        "type": "object"
+      },
+      "WindowMinutes": {
+        "format": "uint64",
+        "maximum": 1440,
+        "minimum": 1,
+        "type": "integer"
       }
     },
     "securitySchemes": {
@@ -10151,6 +10234,134 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MaintenanceJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          }
+        }
+      }
+    },
+    "/api/v1/admin/wake-schedule": {
+      "put": {
+        "operationId": "update_wake_schedule",
+        "parameters": [
+          {
+            "description": "Required together with a matching Origin for cookie-authenticated mutations; obtain from the sct_csrf cookie (with __Host- prefix on HTTPS).",
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWakeScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WakeSchedule"
                 }
               }
             },
@@ -22765,6 +22976,114 @@
           }
         }
       }
+    },
+    "/api/v1/wake-schedule": {
+      "get": {
+        "operationId": "inspect_wake_schedule",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WakeSchedule"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Structured error with X-Request-Id; retryable failures include Retry-After."
+          }
+        }
+      }
     }
   },
   "security": [
@@ -23432,6 +23751,24 @@
       "path": "/api/v1/admin/grants/{grant}",
       "request_schema": "ExpectedRevision",
       "response_schema": null
+    },
+    {
+      "implemented": true,
+      "method": "GET",
+      "milestone": "M4",
+      "operation_id": "inspect_wake_schedule",
+      "path": "/api/v1/wake-schedule",
+      "request_schema": null,
+      "response_schema": "WakeSchedule"
+    },
+    {
+      "implemented": true,
+      "method": "PUT",
+      "milestone": "M4",
+      "operation_id": "update_wake_schedule",
+      "path": "/api/v1/admin/wake-schedule",
+      "request_schema": "UpdateWakeScheduleRequest",
+      "response_schema": "WakeSchedule"
     },
     {
       "implemented": true,

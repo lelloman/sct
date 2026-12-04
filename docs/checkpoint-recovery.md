@@ -85,10 +85,10 @@ payload destination. An empty already migrated ScT catalog is accepted; existing
 application data or unrelated tables are refused. The supplied package must use
 the current catalog schema version and migration checksums. Unsupported formats
 are rejected before recovery writes. Recovery never opens the old catalog's
-backend destinations or resolves its credential references. Schema 26 (retention
-time floor: version supersession times, deferred expiry jobs and the floor bound)
-is the current version; packages exported at schema 25 or earlier are refused and
-must be re-exported from an upgraded catalog.
+backend destinations or resolves its credential references. Schema 27 (the
+storage wake schedule, after schema 26's retention time floor) is the current
+version; packages exported at schema 26 or earlier are refused and must be
+re-exported from an upgraded catalog.
 
 ```sh
 # Set this variable securely to the isolated database connection string.

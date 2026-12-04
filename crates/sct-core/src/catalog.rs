@@ -208,6 +208,13 @@ impl Catalog {
                 include_str!("../migrations/0026_retention_floor.sql").into(),
                 false,
             ),
+            sqlx::migrate::Migration::new(
+                27,
+                "wake_schedule".into(),
+                sqlx::migrate::MigrationType::Simple,
+                include_str!("../migrations/0027_wake_schedule.sql").into(),
+                false,
+            ),
         ];
         let migrator = sqlx::migrate::Migrator {
             migrations: migrations.into(),

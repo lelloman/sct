@@ -78,6 +78,8 @@ Unimplemented routes return a structured 404 and are absent from OpenAPI paths a
 | create_grant | POST | `/api/v1/admin/grants` | CreateGrantRequest | GrantInspection | M1 | true |
 | list_grants | GET | `/api/v1/admin/grants` | ListGrantsQuery | GrantPage | M1 | true |
 | revoke_grant | DELETE | `/api/v1/admin/grants/{grant}` | ExpectedRevision | reserved | M1 | true |
+| inspect_wake_schedule | GET | `/api/v1/wake-schedule` | reserved | WakeSchedule | M4 | true |
+| update_wake_schedule | PUT | `/api/v1/admin/wake-schedule` | UpdateWakeScheduleRequest | WakeSchedule | M4 | true |
 | list_backends | GET | `/api/v1/admin/backends` | ListRequest | BackendPage | M4 | true |
 | configure_backend | PUT | `/api/v1/admin/backends/{backend}` | ConfigureBackendRequest | BackendConfiguration | M4 | true |
 | backend_configuration | GET | `/api/v1/admin/backends/{backend}/configuration` | reserved | BackendConfiguration | M4 | true |

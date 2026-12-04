@@ -20,6 +20,8 @@ fn list(v: List) -> Result<ListRequest> {
 }
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/api/v1/wake-schedule", get(wake_schedule))
+        .route("/api/v1/admin/wake-schedule", put(update_wake_schedule))
         .route("/api/v1/admin/backends", get(backends))
         .route("/api/v1/admin/backends/{backend}", put(configure_backend))
         .route(
@@ -37,6 +39,18 @@ pub fn routes() -> Router<App> {
             "/api/v1/admin/allocations/{allocation}/management",
             get(allocation_management),
         )
+}
+async fn wake_schedule(State(app): State<App>, Auth(actor): Auth) -> Result<Json<WakeSchedule>> {
+    Ok(Json(app.writer.wake_schedule(&actor).await?))
+}
+async fn update_wake_schedule(
+    State(app): State<App>,
+    Auth(actor): Auth,
+    b: Body<UpdateWakeScheduleRequest>,
+) -> Result<Json<WakeSchedule>> {
+    Ok(Json(
+        app.writer.update_wake_schedule(&actor, &body(b)?).await?,
+    ))
 }
 async fn backends(State(app): State<App>, Auth(actor): Auth, q: List) -> Result<Json<BackendPage>> {
     Ok(Json(app.writer.list_backends(&actor, &list(q)?).await?))

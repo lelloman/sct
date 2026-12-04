@@ -4,6 +4,14 @@ import PoolAdmin from "./PoolAdmin.vue";
 import BackendAdmin from "./BackendAdmin.vue";
 import AllocationAdmin from "./AllocationAdmin.vue";
 import RootAdmin from "./RootAdmin.vue";
+import WakeScheduleAdmin from "./WakeScheduleAdmin.vue";
+const sections: Record<string, string> = {
+  roots: "Roots",
+  pools: "Pools",
+  backends: "Backends",
+  allocations: "Allocations",
+  wake: "Wake window",
+};
 const tab = ref("roots");
 </script>
 <template>
@@ -11,16 +19,18 @@ const tab = ref("roots");
   <p class="muted">Provision storage and control service-wide capacity.</p>
   <nav class="tabs" aria-label="Storage administration sections">
     <button
-      v-for="item in ['roots', 'pools', 'backends', 'allocations']"
+      v-for="(label, item) in sections"
       :key="item"
       class="quiet"
       :aria-pressed="tab === item"
       @click="tab = item"
     >
-      {{ item.charAt(0).toUpperCase() + item.slice(1) }}
+      {{ label }}
     </button>
   </nav>
   <RootAdmin v-if="tab === 'roots'" /><PoolAdmin
     v-else-if="tab === 'pools'"
-  /><BackendAdmin v-else-if="tab === 'backends'" /><AllocationAdmin v-else />
+  /><BackendAdmin v-else-if="tab === 'backends'" /><WakeScheduleAdmin
+    v-else-if="tab === 'wake'"
+  /><AllocationAdmin v-else />
 </template>
