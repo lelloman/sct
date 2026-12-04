@@ -7,6 +7,7 @@ import type {
   RootManagement,
   AllocationPage,
   BackendConfiguration,
+  WakeSchedule,
 } from "../src/generated/api";
 
 test("administrator provisions physical storage and root limits with guarded allocation resizing", async ({
@@ -155,4 +156,58 @@ test("administrator provisions physical storage and root limits with guarded all
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("administrator limits deferrable work to a daily wake window in local time", async ({
+  page,
+  request,
+}) => {
+  const read = async () =>
+    (await (
+      await request.get("/api/v1/wake-schedule", {
+        headers: {
+          Authorization: `Bearer ${process.env.SCT_E2E_ADMIN_TOKEN!}`,
+        },
+      })
+    ).json()) as WakeSchedule;
+  await page.goto("/");
+  await page
+    .getByText("Sign in with a program or recovery credential", {
+      exact: true,
+    })
+    .click();
+  await page
+    .getByLabel("Credential", { exact: true })
+    .fill(process.env.SCT_E2E_ADMIN_TOKEN!);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page
+    .getByRole("link", { name: "Storage administration", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Wake window", exact: true }).click();
+  await expect(page.getByTestId("wake-status")).toContainText("No window");
+
+  await page.getByLabel("Limit deferrable work to a daily window").check();
+  await page.getByLabel("Opens at (local time)").fill("03:00");
+  await page.getByLabel("Closes at (local time)").fill("05:00");
+  await page.getByRole("button", { name: "Save wake window" }).click();
+  await expect(page.getByRole("status")).toHaveText("Wake window saved.");
+
+  // Stored in UTC: the browser's offset converts local 03:00.
+  const offset = await page.evaluate(() => new Date().getTimezoneOffset());
+  const saved = await read();
+  expect(saved.window).toEqual({
+    start_minute_utc: (((180 + offset) % 1440) + 1440) % 1440,
+    duration_minutes: 120,
+  });
+
+  await page.reload();
+  await page.getByRole("button", { name: "Wake window", exact: true }).click();
+  await expect(page.getByLabel("Opens at (local time)")).toHaveValue("03:00");
+  await expect(page.getByLabel("Closes at (local time)")).toHaveValue("05:00");
+  await expect(page.getByTestId("wake-status")).toContainText(/window/);
+
+  await page.getByLabel("Limit deferrable work to a daily window").uncheck();
+  await page.getByRole("button", { name: "Save wake window" }).click();
+  await expect(page.getByRole("status")).toHaveText("Wake window saved.");
+  expect((await read()).window).toBeNull();
 });

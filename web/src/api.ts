@@ -71,6 +71,8 @@ export function errorMessage(error: unknown): string {
         "Temporary storage is full. An administrator can review capacity.",
       destination_unavailable:
         "Storage is temporarily unavailable. Try again shortly.",
+      storage_deferred:
+        "Storage is asleep until its wake window. Try again when it opens.",
       archive_not_configured:
         "ISO export is not configured. Ask an administrator to configure archive storage and the recovery bundle.",
       archive_quota_exhausted:
