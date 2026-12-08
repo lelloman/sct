@@ -2,6 +2,12 @@
 # Destructive tests run only against resources created by this invocation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# MinIO RELEASE.2025-04-22T22-12-26Z (commit 0d7408fc). MinIO no longer publishes
+# anonymously pullable images (quay.io answers "unauthorized", Docker Hub's
+# minio/minio is gone); Bitnami's frozen legacy build carries the same commit.
+# It runs as uid 1001, so the server uses the image's writable data directory.
+sct_minio_image=docker.io/bitnamilegacy/minio:2025.4.22@sha256:50cec18ac4184af4671a78aedd5554942c8ae105d51a465fa82037949046da01
+sct_minio_server=(--entrypoint minio "$sct_minio_image" server /bitnami/minio/data)
 sct_repo="$PWD"
 sct_run="sct-qualification-$(date +%Y%m%d-%H%M%S)-$$"
 sct_artifacts="${SCT_QUALIFICATION_ARTIFACTS:-$sct_repo/target/qualification/$sct_run}"
@@ -45,14 +51,14 @@ fi
 sct_network="$sct_run"
 docker network create --internal "$sct_network" >/dev/null
 start() { local name="$1"; shift; docker run -d --name "$name" --network "$sct_network" "$@" >/dev/null; sct_containers+=("$name"); }
-for sct_backend_image in postgres:17-alpine quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z; do
+for sct_backend_image in postgres:17-alpine "$sct_minio_image"; do
   if ! docker image inspect "$sct_backend_image" >/dev/null 2>&1; then
     docker pull "$sct_backend_image"
   fi
 done
-docker image inspect "$sct_image" postgres:17-alpine quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z --format '{{.Id}} {{json .RepoDigests}}' > "$sct_artifacts/images.txt"
+docker image inspect "$sct_image" postgres:17-alpine "$sct_minio_image" --format '{{.Id}} {{json .RepoDigests}}' > "$sct_artifacts/images.txt"
 start "$sct_run-pg" --network-alias postgres --memory 2g --shm-size 256m -e POSTGRES_PASSWORD=sct-test -e POSTGRES_DB=sct_test postgres:17-alpine
-start "$sct_run-s3" --network-alias minio --memory 1g -e MINIO_ROOT_USER=sct-test-access -e MINIO_ROOT_PASSWORD=sct-test-secret quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+start "$sct_run-s3" --network-alias minio --memory 1g -e MINIO_ROOT_USER=sct-test-access -e MINIO_ROOT_PASSWORD=sct-test-secret "${sct_minio_server[@]}"
 start "$sct_run-proxy" --network-alias proxy --memory 256m -e UPSTREAM_HOST=minio "$sct_image" python3 tests/qualification/proxy.py
 for attempt in {1..60}; do
   if docker exec "$sct_run-pg" pg_isready -h 127.0.0.1 -U postgres -d sct_test >/dev/null 2>&1 && docker exec "$sct_run-proxy" curl -fsS http://minio:9000/minio/health/ready >/dev/null 2>&1; then break; fi

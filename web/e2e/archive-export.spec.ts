@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,16 +33,17 @@ test("browser previews, exports a real ISO and records bound read-back without s
     await page
       .getByRole("link", { name: "Disc archives", exact: true })
       .click();
+    // Labels need not be unique: a fixed one also matches earlier runs' collections.
+    const label = `Export workflow ${randomUUID()}`;
     await page.getByText("Create a collection", { exact: true }).click();
-    await page
-      .getByLabel("Collection label", { exact: true })
-      .fill("Export workflow");
+    await page.getByLabel("Collection label", { exact: true }).fill(label);
     await page
       .getByRole("button", { name: "Create collection", exact: true })
       .click();
     await expect(
-      page.getByRole("heading", { name: "Export workflow", exact: true }),
+      page.getByRole("heading", { name: label, exact: true }),
     ).toBeVisible();
+    await expect(page).toHaveURL(/#\/archives\/[^/]+$/);
     const collection = new URL(page.url()).hash.split("/").at(-1)!;
     const mutations: string[] = [];
     page.on("request", (req) => {
@@ -55,7 +56,11 @@ test("browser previews, exports a real ISO and records bound read-back without s
     await page.getByText("Plan the next disc set", { exact: true }).click();
     const sourceRoot = page.getByLabel("Source root", { exact: true });
     await expect(sourceRoot).toBeEnabled({ timeout: 10_000 });
-    await sourceRoot.selectOption({ index: 1 });
+    // Other scenarios share the fixture and add roots: pick ours by id, not position.
+    await expect(sourceRoot.locator(`option[value="${root.id}"]`)).toHaveCount(
+      1,
+    );
+    await sourceRoot.selectOption(root.id);
     await page.getByLabel("Source path", { exact: true }).fill("/backup.txt");
     await page
       .getByRole("button", { name: "Find saved versions", exact: true })
