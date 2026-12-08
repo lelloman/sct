@@ -323,7 +323,9 @@ impl TransferEngine {
             tx.commit().await?;
             return Ok(64);
         }
-        let candidates=sqlx::query("SELECT c.generation,EXISTS(SELECT 1 FROM graph_marks m WHERE m.root_id=c.root_id AND m.digest=c.digest AND m.scan_id=s.scan_id) live FROM object_copies c JOIN graph_scans s ON s.root_id=c.root_id WHERE c.root_id=$1 AND c.state='available' AND c.generation>s.after_key ORDER BY c.generation LIMIT 64")
+        // A copy an unreleased checkpoint pins counts as live: it stays charged
+        // and is reconsidered by a later sweep once the checkpoint is released.
+        let candidates=sqlx::query("SELECT c.generation,EXISTS(SELECT 1 FROM graph_marks m WHERE m.root_id=c.root_id AND m.digest=c.digest AND m.scan_id=s.scan_id) OR EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') live FROM object_copies c JOIN graph_scans s ON s.root_id=c.root_id WHERE c.root_id=$1 AND c.state='available' AND c.generation>s.after_key ORDER BY c.generation LIMIT 64")
             .bind(&fence.root).fetch_all(&mut *tx).await?;
         let mut marked = 0;
         // The reachability proof and deletion intent share one root transaction.
