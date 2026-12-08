@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# MinIO RELEASE.2025-04-22T22-12-26Z (commit 0d7408fc). MinIO no longer publishes
+# anonymously pullable images (quay.io answers "unauthorized", Docker Hub's
+# minio/minio is gone); Bitnami's frozen legacy build carries the same commit.
+# It runs as uid 1001, so the server uses the image's writable data directory.
+sct_minio_image=docker.io/bitnamilegacy/minio:2025.4.22@sha256:50cec18ac4184af4671a78aedd5554942c8ae105d51a465fa82037949046da01
+sct_minio_server=(--entrypoint minio "$sct_minio_image" server /bitnami/minio/data)
 sct_pg=""
 sct_s3=""
 cleanup() {
@@ -11,7 +17,7 @@ trap cleanup EXIT
 sct_pg="$(docker run --detach --rm -e POSTGRES_PASSWORD=sct-test -e POSTGRES_DB=sct_test -p 127.0.0.1::5432 postgres:17-alpine)"
 export SCT_TEST_S3_ACCESS=sct-test-access
 export SCT_TEST_S3_SECRET=sct-test-secret
-sct_s3="$(docker run --detach --rm -e MINIO_ROOT_USER="$SCT_TEST_S3_ACCESS" -e MINIO_ROOT_PASSWORD="$SCT_TEST_S3_SECRET" -p 127.0.0.1::9000 quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data)"
+sct_s3="$(docker run --detach --rm -e MINIO_ROOT_USER="$SCT_TEST_S3_ACCESS" -e MINIO_ROOT_PASSWORD="$SCT_TEST_S3_SECRET" -p 127.0.0.1::9000 "${sct_minio_server[@]}")"
 export SCT_TEST_S3_ENDPOINT="http://$(docker port "$sct_s3" 9000/tcp)"
 for attempt in {1..60}; do
   if docker exec "$sct_pg" pg_isready -h 127.0.0.1 -U postgres -d sct_test >/dev/null 2>&1 && curl --silent --fail "$SCT_TEST_S3_ENDPOINT/minio/health/ready" >/dev/null; then break; fi
