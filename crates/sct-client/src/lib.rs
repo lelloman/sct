@@ -36,7 +36,9 @@ impl Client {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
+            // Longer than a storage gateway holds a request while it wakes the
+            // storage (100 s for farlab's), so a wake is not seen as a failure.
+            .read_timeout(Duration::from_secs(150))
             .build()
             .map_err(|_| "could not initialize HTTP transport")?;
         Ok(Self {
