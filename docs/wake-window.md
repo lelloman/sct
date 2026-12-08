@@ -43,5 +43,9 @@ detached:
 | detached | open, or no window | wakes storage | wakes storage |
 | detached | closed | `storage_deferred` + delay | wakes storage |
 
+A request that wakes storage is held until ScT is ready (up to 100 s at farlab)
+or answered `destination_unavailable` with a retry delay. The Rust SDK's 150 s
+read timeout outlasts the hold, so a wake is not reported as a transport error.
+
 Without a copy of the schedule (a fresh gateway before ScT first runs) nothing
 is deferred. Work already running when the window closes is not interrupted.
