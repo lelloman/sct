@@ -398,3 +398,108 @@ async fn purge_subtree_resumes_with_atomic_snapshots_and_rechecks_authority() {
         131
     );
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn purge_completes_while_a_checkpoint_pins_the_content() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/pinned-purge", 4000).await;
+    sqlx::query(
+        "UPDATE roots SET default_policy=jsonb_set(default_policy,'{keep_versions}','200')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let memory = Arc::new(MemoryStore::default());
+    let stores = BTreeMap::from([("one".into(), memory as Arc<dyn ObjectStore>)]);
+    let e = TransferEngine::new(w.clone(), stores, 2, 3600).unwrap();
+    let u = ready_bytes(&e, &w, &a, &r.id, "file", b"old content")
+        .await
+        .unwrap();
+    let old = e.commit_upload(&a, &r.id, &u).await.unwrap();
+    let u = ready_bytes(&e, &w, &a, &r.id, "file", b"new content")
+        .await
+        .unwrap();
+    e.commit_upload(&a, &r.id, &u).await.unwrap();
+    let checkpoint = w
+        .create_checkpoint(
+            &a,
+            &CreateCheckpointRequest {
+                idempotency_key: key(),
+            },
+        )
+        .await
+        .unwrap();
+    let directory = std::env::temp_dir().join(format!("sct-checkpoint-{}", uuid::Uuid::new_v4()));
+    let exporter = e.clone().with_checkpoint_directory(directory.clone());
+    for _ in 0..50 {
+        exporter.tick().await.unwrap();
+        if w.checkpoint(&a, &checkpoint.id).await.unwrap().state == CheckpointState::Exported {
+            break;
+        }
+    }
+    let exported = w.checkpoint(&a, &checkpoint.id).await.unwrap();
+    assert_eq!(exported.state, CheckpointState::Exported);
+    let revision = w.inspect_root(&a, &r.id).await.unwrap().revision;
+    let job = e
+        .purge(
+            &a,
+            &r.id,
+            &PurgeRequest {
+                idempotency_key: key(),
+                expected_revision: revision,
+                target: PurgeTarget::HistoricalVersion {
+                    version_id: old.version_id,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // The checkpoint's pin keeps the old copy; it does not block the job or the root.
+    finish(&e, &a, &r.id, &job.id).await;
+    let u = ready_bytes(&e, &w, &a, &r.id, "file", b"newer content")
+        .await
+        .unwrap();
+    e.commit_upload(&a, &r.id, &u).await.unwrap();
+    let pinned_deleted = |db: PgPool, id: String| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 AND c.state='deleted'")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        pinned_deleted(db.clone(), checkpoint.id.as_str().into()).await,
+        0
+    );
+    w.release_checkpoint(
+        &a,
+        &checkpoint.id,
+        &ReleaseCheckpointRequest {
+            expected_revision: exported.revision,
+            acknowledge_release: true,
+        },
+    )
+    .await
+    .unwrap();
+    // A later sweep reclaims it once released, and the root accepts uploads.
+    let mut upload = None;
+    for _ in 0..20 {
+        e.tick().await.unwrap();
+        match ready_bytes(&e, &w, &a, &r.id, "file", b"newest content").await {
+            Ok(ready) => {
+                upload = Some(ready);
+                break;
+            }
+            Err(error) => assert_eq!(error.0, ErrorCode::RootBusy),
+        }
+    }
+    e.commit_upload(&a, &r.id, &upload.expect("root stayed busy"))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        e.tick().await.unwrap();
+    }
+    assert!(pinned_deleted(db.clone(), checkpoint.id.as_str().into()).await > 0);
+    let _ = tokio::fs::remove_dir_all(directory).await;
+}
