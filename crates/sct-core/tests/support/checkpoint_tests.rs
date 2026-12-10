@@ -104,6 +104,12 @@ async fn checkpoint_capture_fences_publication_and_failed_restart_keeps_pins() {
         )
         .await
         .unwrap();
+    // The pin kept the dropped copy without holding the root; the next
+    // operation's sweep reclaims it now that the checkpoint is released.
+    let third = ready_bytes(&engine, &resumed, &a, &r.id, "file", b"third")
+        .await
+        .unwrap();
+    engine.commit_upload(&a, &r.id, &third).await.unwrap();
     for _ in 0..5 {
         engine.tick().await.unwrap();
     }
