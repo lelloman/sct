@@ -503,3 +503,116 @@ async fn purge_completes_while_a_checkpoint_pins_the_content() {
     assert!(pinned_deleted(db.clone(), checkpoint.id.as_str().into()).await > 0);
     let _ = tokio::fs::remove_dir_all(directory).await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn retention_does_not_hold_the_root_while_a_checkpoint_pins_the_dropped_copy() {
+    let (w, a, db) = setup().await;
+    // keep_versions 1: each upload drops the previous version's content.
+    let r = root(&w, &a, "/pinned-retention", 4000).await;
+    let memory = Arc::new(MemoryStore::default());
+    let stores = BTreeMap::from([("one".into(), memory as Arc<dyn ObjectStore>)]);
+    let directory = std::env::temp_dir().join(format!("sct-checkpoint-{}", uuid::Uuid::new_v4()));
+    let e = TransferEngine::new(w.clone(), stores, 2, 3600)
+        .unwrap()
+        .with_checkpoint_directory(directory.clone());
+    let u = ready_bytes(&e, &w, &a, &r.id, "file", b"old content")
+        .await
+        .unwrap();
+    e.commit_upload(&a, &r.id, &u).await.unwrap();
+    let checkpoint = w
+        .create_checkpoint(
+            &a,
+            &CreateCheckpointRequest {
+                idempotency_key: key(),
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        e.tick().await.unwrap();
+        if w.checkpoint(&a, &checkpoint.id).await.unwrap().state == CheckpointState::Exported {
+            break;
+        }
+    }
+    let exported = w.checkpoint(&a, &checkpoint.id).await.unwrap();
+    assert_eq!(exported.state, CheckpointState::Exported);
+    // Publishing this retires the old version, whose copy the checkpoint pins.
+    let u = ready_bytes(&e, &w, &a, &r.id, "file", b"new content")
+        .await
+        .unwrap();
+    e.commit_upload(&a, &r.id, &u).await.unwrap();
+    // The upload's operation still completes, so the root takes the next upload.
+    let mut upload = None;
+    for _ in 0..20 {
+        e.tick().await.unwrap();
+        match ready_bytes(&e, &w, &a, &r.id, "file", b"newer content").await {
+            Ok(ready) => {
+                upload = Some(ready);
+                break;
+            }
+            Err(error) => assert_eq!(error.0, ErrorCode::RootBusy),
+        }
+    }
+    e.commit_upload(&a, &r.id, &upload.expect("root stayed busy"))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        e.tick().await.unwrap();
+    }
+    let pinned = |db: PgPool, id: String, state: &'static str| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 AND c.state=$2")
+            .bind(id)
+            .bind(state)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let id: String = checkpoint.id.as_str().into();
+    assert_eq!(pinned(db.clone(), id.clone(), "deleted").await, 0);
+    w.release_checkpoint(
+        &a,
+        &checkpoint.id,
+        &ReleaseCheckpointRequest {
+            expected_revision: exported.revision,
+            acknowledge_release: true,
+        },
+    )
+    .await
+    .unwrap();
+    // Once released, a later operation's sweep reclaims the copy.
+    let mut upload = None;
+    for _ in 0..20 {
+        e.tick().await.unwrap();
+        match ready_bytes(&e, &w, &a, &r.id, "file", b"newest content").await {
+            Ok(ready) => {
+                upload = Some(ready);
+                break;
+            }
+            Err(error) => assert_eq!(error.0, ErrorCode::RootBusy),
+        }
+    }
+    e.commit_upload(&a, &r.id, &upload.expect("root stayed busy"))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        e.tick().await.unwrap();
+    }
+    assert_eq!(pinned(db.clone(), id, "available").await, 0);
+    // Every charge was released exactly once: staging is empty and the root's
+    // allocation holds just its live copies.
+    let staging: (i64, i64, i64) = sqlx::query_as(
+        "SELECT occupied,pending_cleanup,reserved FROM allocations WHERE root_id IS NULL",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(staging, (0, 0, 0));
+    let (occupied, live): (i64, i64) = sqlx::query_as("SELECT a.occupied,(SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c WHERE c.allocation_id=a.id AND c.state<>'deleted') FROM allocations a WHERE a.root_id=$1")
+        .bind(r.id.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(occupied, live);
+    let _ = tokio::fs::remove_dir_all(directory).await;
+}

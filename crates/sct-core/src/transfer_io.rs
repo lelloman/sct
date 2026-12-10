@@ -241,6 +241,40 @@ impl TransferEngine {
         tx.commit().await?;
         Ok(())
     }
+    /// Publication moves the copies a new version no longer references to
+    /// staging, for this operation to delete. A copy an unreleased checkpoint
+    /// pins cannot be deleted yet, and while it sits in staging the operation
+    /// cannot finish: the root would refuse every upload until the checkpoint is
+    /// released. Return such copies to the root's retained allocation instead.
+    /// There they stay charged, like any pinned copy, and a later sweep reclaims
+    /// them once the checkpoint is released. Without room to take them back,
+    /// they stay staged and the operation waits for the release.
+    pub(crate) async fn unstage_pinned(&self, fence: &OperationFence) -> Result<()> {
+        let mut tx = self.writer.transaction().await?;
+        lock_content_root(&mut tx, &fence.root).await?;
+        check_fence(&mut tx, fence, self.writer.epoch).await?;
+        let pools=sqlx::query("SELECT a.id retained,s.id staging,a.pool_id FROM allocations a JOIN allocations s ON s.pool_id=a.pool_id AND s.root_id IS NULL WHERE a.root_id=$1 ORDER BY a.pool_id").bind(&fence.root).fetch_all(&mut *tx).await?;
+        for p in pools {
+            let retained: String = p.get("retained");
+            let staging: String = p.get("staging");
+            sqlx::query("SELECT id FROM pools WHERE id=$1 FOR UPDATE")
+                .bind(p.get::<String, _>("pool_id"))
+                .fetch_one(&mut *tx)
+                .await?;
+            let bytes:i64=sqlx::query_scalar("WITH moved AS (UPDATE object_copies c SET allocation_id=$3,pending_charge=false WHERE c.operation_id=$1 AND c.allocation_id=$2 AND c.state='available' AND c.pending_charge AND EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') RETURNING c.bytes) SELECT COALESCE(sum(bytes),0)::bigint FROM moved").bind(&fence.id).bind(&staging).bind(&retained).fetch_one(&mut *tx).await?;
+            if bytes == 0 {
+                continue;
+            }
+            let back=sqlx::query("UPDATE allocations SET occupied=occupied+$2 WHERE id=$1 AND occupied+$2+reserved<=capacity").bind(&retained).bind(bytes).execute(&mut *tx).await?.rows_affected();
+            let out=sqlx::query("UPDATE allocations SET occupied=occupied-$2,pending_cleanup=pending_cleanup-$2 WHERE id=$1 AND occupied>=$2 AND pending_cleanup>=$2").bind(&staging).bind(bytes).execute(&mut *tx).await?.rows_affected();
+            if back != 1 || out != 1 {
+                // Dropping the transaction rolls every pool back.
+                return Ok(());
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     pub async fn cleanup_copies(&self, fence: &OperationFence) -> Result<usize> {
         let rows = {
             let mut tx = self.writer.transaction().await?;
@@ -412,6 +446,7 @@ impl TransferEngine {
                 continue;
             }
             if terminal && garbage < 64 {
+                self.unstage_pinned(&fence).await?;
                 self.writer.release_unused_reservations(&fence).await?;
                 if !self.complete_lifecycle(&fence).await? {
                     let _ = self.writer.finish_operation(&fence, false).await;
