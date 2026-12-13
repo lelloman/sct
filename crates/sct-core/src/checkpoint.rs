@@ -24,6 +24,9 @@ fn inspect(row: &PgRow) -> Result<CheckpointInspection> {
         created_at_ms: (row.get::<i64, _>("created_ms") as u64).try_into()?,
     })
 }
+/// Copies pinned per capture transaction.
+const PIN_BATCH: i64 = 8192;
+
 impl Writer {
     pub async fn create_checkpoint(
         &self,
@@ -200,22 +203,14 @@ impl Writer {
         if barrier.get::<String, _>("state") != "fencing" {
             return Ok(());
         }
-        let rows=sqlx::query("SELECT generation,created_sequence,bytes FROM object_copies WHERE state='available' AND created_sequence>$1 AND created_sequence<=$2 ORDER BY created_sequence LIMIT 256").bind(barrier.get::<i64,_>("inventory_cursor")).bind(barrier.get::<i64,_>("generation_watermark")).fetch_all(&mut *tx).await?;
-        let mut bytes = 0i64;
-        for row in &rows {
-            sqlx::query("INSERT INTO checkpoint_objects(checkpoint_id,generation) VALUES($1,$2)")
-                .bind(&checkpoint)
-                .bind(row.get::<String, _>("generation"))
-                .execute(&mut *tx)
-                .await?;
-            bytes += row.get::<i64, _>("bytes");
-        }
-        let cursor = rows
-            .last()
-            .map_or(barrier.get::<i64, _>("inventory_cursor"), |r| {
-                r.get("created_sequence")
-            });
-        sqlx::query("UPDATE checkpoints SET inventory_cursor=$2,pinned_bytes=pinned_bytes+$3,revision=$4,state=$5 WHERE id=$1").bind(&checkpoint).bind(cursor).bind(bytes).bind(id()).bind(if rows.len()<256 {"exporting"}else{"fencing"}).execute(&mut *tx).await?;
+        // One set-based statement per batch: pinning row by row capped capture at
+        // ~128 copies a second, so a catalog of ~80k copies outlasted the export
+        // timeout. A batch stays far below the writer lease's 30 s.
+        let row=sqlx::query("WITH batch AS (SELECT generation,created_sequence,bytes FROM object_copies WHERE state='available' AND created_sequence>$2 AND created_sequence<=$3 ORDER BY created_sequence LIMIT $4), pinned AS (INSERT INTO checkpoint_objects(checkpoint_id,generation) SELECT $1,generation FROM batch) SELECT count(*) n,COALESCE(max(created_sequence),$2) cursor,COALESCE(sum(bytes),0)::bigint bytes FROM batch").bind(&checkpoint).bind(barrier.get::<i64,_>("inventory_cursor")).bind(barrier.get::<i64,_>("generation_watermark")).bind(PIN_BATCH).fetch_one(&mut *tx).await?;
+        let pinned: i64 = row.get("n");
+        let cursor: i64 = row.get("cursor");
+        let bytes: i64 = row.get("bytes");
+        sqlx::query("UPDATE checkpoints SET inventory_cursor=$2,pinned_bytes=pinned_bytes+$3,revision=$4,state=$5 WHERE id=$1").bind(&checkpoint).bind(cursor).bind(bytes).bind(id()).bind(if pinned<PIN_BATCH {"exporting"}else{"fencing"}).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
