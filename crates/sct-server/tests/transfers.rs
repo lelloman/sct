@@ -192,6 +192,9 @@ async fn real_transfer_placements() {
             state as u8
         })
         .collect();
+    // The second half repeats the first, so the file holds duplicate chunks: the
+    // client must send each digest once while uploads overlap.
+    let bytes = [bytes.as_slice(), bytes.as_slice()].concat();
     for (index, names) in [
         vec!["local1"],
         vec!["s3one"],
@@ -228,6 +231,12 @@ async fn real_transfer_placements() {
         std::fs::write(&source, &bytes).unwrap();
         let job_path = directory.join(format!("job-{index}"));
         let plan = job(&client, &root.id, &source, &job_path).await;
+        let planned = std::fs::read_to_string(job_path.join("chunks.jsonl")).unwrap();
+        let distinct: std::collections::BTreeSet<_> = planned.lines().collect();
+        assert!(
+            distinct.len() < planned.lines().count(),
+            "no duplicate chunks"
+        );
         // First attempt physically writes a copy, loses its response, then resumes
         // from only the saved job. Server recovery verifies the uncertain bytes.
         injectors[names.last().unwrap()]

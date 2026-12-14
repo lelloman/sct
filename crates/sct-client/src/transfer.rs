@@ -3,10 +3,12 @@ use crate::{Client, Error};
 use sct_protocol::*;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
+use tokio::task::JoinSet;
 
 #[derive(Serialize, Deserialize)]
 struct JobFile {
@@ -432,7 +434,12 @@ impl Client {
         missing: &Path,
     ) -> Result<(), Error> {
         // Second sequential pass verifies even reusable chunks, not just missing ones.
+        // Verification stays in order; only the PUTs overlap, so the server's
+        // per-chunk storage round trips do not add up. A digest goes out once: the
+        // server refuses a chunk whose first copy is still being written.
         let mut index = BufReader::new(File::open(job.directory.join("chunks.jsonl"))?).lines();
+        let mut sent = HashSet::new();
+        let mut inflight = JoinSet::new();
         for chunk in chunker(File::open(&job.saved.source)?) {
             let chunk = chunk.map_err(|e| Error::Local(e.to_string()))?;
             let expected: ChunkReference =
@@ -442,12 +449,22 @@ impl Client {
             {
                 return Err(Error::SourceChanged);
             }
-            if missing.join(expected.digest.as_str()).exists() {
-                self.upload_chunk(root, upload, chunk.data).await?;
+            if missing.join(expected.digest.as_str()).exists()
+                && sent.insert(expected.digest.as_str().to_owned())
+            {
+                if inflight.len() >= UPLOAD_CONCURRENCY {
+                    joined(inflight.join_next().await)?;
+                }
+                let (client, root, upload) = (self.clone(), root.clone(), upload.clone());
+                inflight
+                    .spawn(async move { client.upload_chunk(&root, &upload, chunk.data).await });
             }
         }
         if index.next().is_some() {
             return Err(Error::SourceChanged);
+        }
+        while let Some(result) = inflight.join_next().await {
+            joined(Some(result))?;
         }
         Ok(())
     }
@@ -507,6 +524,18 @@ impl Client {
         Ok(received)
     }
 }
+/// Chunk PUTs one upload keeps in flight. The server bounds the writes it runs
+/// at once by its `workers` setting; extra requests wait there for a slot.
+const UPLOAD_CONCURRENCY: usize = 4;
+
+fn joined(result: Option<Result<Result<(), Error>, tokio::task::JoinError>>) -> Result<(), Error> {
+    match result {
+        Some(Ok(outcome)) => outcome,
+        Some(Err(error)) => Err(Error::Local(format!("chunk upload task failed: {error}"))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn checked(response: reqwest::Response) -> Result<reqwest::Response, Error> {
     if response.status().is_success() {
         Ok(response)
