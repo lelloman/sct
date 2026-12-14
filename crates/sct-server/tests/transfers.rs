@@ -490,6 +490,9 @@ async fn real_transfer_placements() {
                 .await
                 .unwrap();
             tree_workflow::run(&client, &tree.id, &directory.join(format!("tree-{index}"))).await;
+            if names == ["segments1"] {
+                tree_workflow::many_files(&client, &tree.id, &directory.join("many")).await;
+            }
             println!("M3 tree lifecycle passed for {:?}", names);
         }
 

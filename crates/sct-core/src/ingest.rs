@@ -9,6 +9,9 @@ use crate::{
 use sct_protocol::*;
 use sqlx::Row;
 
+/// Manifests one seal call writes before it reports progress.
+const SEAL_BATCH: usize = 256;
+
 impl TransferEngine {
     pub async fn payload_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         self.ingress
@@ -140,16 +143,24 @@ impl TransferEngine {
         check_fence(&mut tx, &s.fence, self.writer.epoch).await?;
         let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN content_objects o USING(root_id,digest) JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.session_id=$1 AND o.kind='chunk' AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available'))").bind(&s.id).fetch_one(&mut *tx).await?;
         require(!missing, ErrorCode::InvalidManifest)?;
-        let rows=sqlx::query("SELECT o.digest,o.body,rb.backend_id FROM session_objects p JOIN content_objects o USING(root_id,digest) JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.session_id=$1 AND o.kind<>'chunk' AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available') ORDER BY o.digest,rb.backend_id LIMIT 8").bind(&s.id).fetch_all(&mut *tx).await?;
+        let rows=sqlx::query("SELECT o.digest,o.body,rb.backend_id FROM session_objects p JOIN content_objects o USING(root_id,digest) JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.session_id=$1 AND o.kind<>'chunk' AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available') ORDER BY o.digest,rb.backend_id LIMIT $2").bind(&s.id).bind(SEAL_BATCH as i64).fetch_all(&mut *tx).await?;
         tx.commit().await?;
+        // Each check above scans the whole session, so a call writes many
+        // manifests; write_copy's slots bound how many run at once.
+        let more = rows.len() == SEAL_BATCH;
+        let mut writes = tokio::task::JoinSet::new();
         for row in rows {
-            self.write_copy(
-                &s.fence,
-                &row.get::<String, _>("digest").parse()?,
-                &row.get::<String, _>("backend_id").parse()?,
-                row.get("body"),
-            )
-            .await?;
+            let (engine, fence) = (self.clone(), s.fence.clone());
+            let digest: ChunkDigest = row.get::<String, _>("digest").parse()?;
+            let backend: BackendId = row.get::<String, _>("backend_id").parse()?;
+            let body: Vec<u8> = row.get("body");
+            writes.spawn(async move { engine.write_copy(&fence, &digest, &backend, body).await });
+        }
+        while let Some(written) = writes.join_next().await {
+            written.map_err(|_| Error(ErrorCode::DestinationUnavailable))??;
+        }
+        if more {
+            return self.upload_status(actor, root, upload).await;
         }
         let mut tx = self.writer.transaction().await?;
         lock_content_root(&mut tx, &s.root).await?;
