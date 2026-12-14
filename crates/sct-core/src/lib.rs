@@ -35,6 +35,7 @@ pub mod content_catalog;
 
 pub mod payload;
 
+mod local_segments;
 pub mod local_store;
 
 pub mod s3_store;

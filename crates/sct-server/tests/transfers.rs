@@ -115,13 +115,18 @@ async fn real_transfer_placements() {
     for (name, kind) in [
         ("local1", "local"),
         ("local2", "local"),
+        ("segments1", "local"),
         ("s3one", "s3"),
         ("s3two", "s3"),
     ] {
         let settings = if kind == "local" {
             let path = directory.join(name);
             std::fs::create_dir(&path).unwrap();
-            json!({"directory":path})
+            if name.starts_with("segments") {
+                json!({"directory":path,"layout":"segments"})
+            } else {
+                json!({"directory":path})
+            }
         } else {
             json!({"endpoint":endpoint,"bucket":format!("sct-{name}"),"region":"us-east-1","access_key_env":"SCT_TEST_S3_ACCESS","secret_key_env":"SCT_TEST_S3_SECRET"})
         };
@@ -143,7 +148,7 @@ async fn real_transfer_placements() {
             &registry,
             &[PoolSetup {
                 id: "pool".parse().unwrap(),
-                capacity: 8_000_000_000u64.try_into().unwrap(),
+                capacity: 16_000_000_000u64.try_into().unwrap(),
                 staging: 128_000_000u64.try_into().unwrap(),
             }],
             &backends,
@@ -201,6 +206,8 @@ async fn real_transfer_placements() {
         vec!["local1", "s3one"],
         vec!["local1", "local2"],
         vec!["s3one", "s3two"],
+        vec!["segments1"],
+        vec!["local1", "segments1"],
     ]
     .into_iter()
     .enumerate()

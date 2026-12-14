@@ -9,6 +9,27 @@ and no external path/symlink substitution. Capacity probes use statvfs available
 bytes minus headroom in addition to catalog pool reservations. Map directories
 on the same volume into one capacity pool.
 
+Local `layout` (`files`, the default, or `segments`) chooses where new objects go.
+One file per object costs a network filesystem several synchronous round trips per
+object; on farlab's NFS share that held uploads to about 5 objects a second.
+`segments` appends objects to `segments/<sequence>-<suffix>.seg` files instead:
+a record is a self-describing header (object path, length, truncated SHA-256)
+followed by the bytes. One writer thread per process appends a batch of
+concurrent writes, `fdatasync`s once, and only then acknowledges every write in
+it. A segment closes at 256 MiB and gets a `.idx` index; indexes are rebuilt from
+segment headers when missing or damaged, and loading writes nothing, so a
+read-only mount can be opened for recovery. Deletion appends a tombstone record,
+and a tombstone outranks any record of its generation. While writes are idle,
+compaction copies the live records and tombstones of a closed segment that is at
+least 30% dead into the open one, syncs, then removes the old files.
+
+Objects stored as files stay where they are: a destination with a `segments`
+directory reads segments first and files second, whatever `layout` says, and
+deleting a file object also writes its file tombstone. Nothing has to be
+migrated. Releases without `layout` reject the setting and refuse to start
+rather than write beside segments they cannot read. Keep `segments` when a
+destination has them; the in-memory index costs about 200 bytes per object.
+
 S3 settings: `endpoint`, `bucket`, `region`, `access_key_env`, `secret_key_env` and
 optional `session_token_env`. Secrets resolve privately at adapter opening.
 Endpoints must use HTTPS except loopback HTTP for integration fixtures. Path-style

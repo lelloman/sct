@@ -33,7 +33,7 @@ test("M3: publish atomic trees and enforce retention with shared staging limits"
   const result = await promisify(execFile)("../scripts/test-trees", [], {
     timeout: 350_000,
   });
-  expect(result.stdout.match(/M3 tree lifecycle passed/g)).toHaveLength(5);
+  expect(result.stdout.match(/M3 tree lifecycle passed/g)).toHaveLength(7);
   expect(result.stdout).toContain("test result: ok");
 });
 
