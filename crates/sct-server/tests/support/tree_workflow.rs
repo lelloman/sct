@@ -271,6 +271,81 @@ pub async fn run(client: &Client, root: &RootId, directory: &Path) {
     assert_eq!(client.purge(root, &request).await.unwrap().id, purge.id);
     assert!(client.inspect_entry(&atomic.id).await.is_err());
 }
+/// A tree with more manifests than one seal call writes (256).
+// Only the transfers test binary calls it; the trees binary shares this module.
+#[allow(dead_code)]
+pub async fn many_files(client: &Client, root: &RootId, directory: &Path) {
+    const FILES: usize = 300;
+    let parent = client
+        .resolve_path(root, &"/".parse().unwrap())
+        .await
+        .unwrap();
+    let atomic = client
+        .create_directory(
+            root,
+            &CreateDirectoryRequest {
+                idempotency_key: key(),
+                parent_id: parent.id,
+                expected_parent_revision: parent.revision,
+                name: "many".parse().unwrap(),
+                versioning: VersioningMode::AtomicDirectory,
+            },
+        )
+        .await
+        .unwrap();
+    let request = draft(client, root, &atomic.id, DraftMode::CompleteReplacement).await;
+    let status = client.create_tree_draft(root, &request).await.unwrap();
+    let mut ids = Vec::new();
+    while ids.len() < FILES {
+        let allocation = AllocateDraftIdentitiesRequest {
+            idempotency_key: key(),
+            count: 100.try_into().unwrap(),
+        };
+        ids.extend(
+            client
+                .allocate_tree_identities(root, &status.id, &allocation)
+                .await
+                .unwrap()
+                .entry_ids,
+        );
+    }
+    let sources = directory.join("many-sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let mutations: Vec<_> = (0..FILES)
+        .map(|n| {
+            let source = sources.join(n.to_string());
+            std::fs::write(&source, format!("many file {n}")).unwrap();
+            TreeMutation::File {
+                identity: DraftEntryIdentity::New {
+                    entry_id: ids[n].clone(),
+                },
+                parent_id: atomic.id.clone(),
+                name: format!("f{n:03}").parse().unwrap(),
+                source,
+            }
+        })
+        .collect();
+    let mut pages: Vec<Vec<TreeMutation>> = Vec::new();
+    for mutation in mutations {
+        match pages.last_mut() {
+            Some(page) if page.len() < 100 => page.push(mutation),
+            _ => pages.push(vec![mutation]),
+        }
+    }
+    let job =
+        TreeJob::prepare(&directory.join("many"), request, pages.into_iter().map(Ok)).unwrap();
+    let receipt = client.upload_tree(&job).await.unwrap();
+    for n in [0, 255, 256, FILES - 1] {
+        let path: RootPath = format!("/f{n:03}").parse().unwrap();
+        let mut output = Vec::new();
+        client
+            .download_snapshot_to(root, &receipt.version_id, &path, None, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, format!("many file {n}").into_bytes());
+    }
+}
+
 async fn finish(client: &Client, root: &RootId, id: &OperationId) {
     for _ in 0..200 {
         let job = client.advance_lifecycle_job(root, id).await.unwrap();
