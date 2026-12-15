@@ -299,9 +299,9 @@ impl TransferEngine {
         }
         let more:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM transfer_retire WHERE session_id=$1 AND reason='admission' AND NOT applied)").bind(&s.id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        let garbage = self.collect_unreferenced(&s.fence).await?;
+        let swept = self.collect_unreferenced(&s.fence).await?;
         self.cleanup_copies(&s.fence).await?;
-        if more || garbage == 64 {
+        if more || !swept {
             return self.upload_status(actor, root, upload).await;
         }
         let available = self.probe_pools(&s.root).await?;
