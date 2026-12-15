@@ -11,6 +11,9 @@ use sct_protocol::*;
 use sqlx::Row;
 use std::sync::Arc;
 
+/// Copies one sweep step checks for reachability.
+const SWEEP_BATCH: i64 = 1024;
+
 #[derive(Clone)]
 pub struct TransferEngine {
     pub(crate) writer: Writer,
@@ -349,28 +352,28 @@ async fn refresh_uncertain(db: &mut sqlx::PgConnection, operation: &str) -> Resu
 impl TransferEngine {
     /// Persist a bounded graph frontier before selecting copies to reclaim.
     /// 64 also denotes unfinished graph work; callers must retry before admission.
-    pub(crate) async fn collect_unreferenced(&self, fence: &OperationFence) -> Result<usize> {
+    /// One bounded mark or sweep step. True once a sweep has finished: every
+    /// unreachable copy it found is marked deleting.
+    pub(crate) async fn collect_unreferenced(&self, fence: &OperationFence) -> Result<bool> {
         let mut tx = self.writer.transaction().await?;
         lock_content_root(&mut tx, &fence.root).await?;
         check_fence(&mut tx, fence, self.writer.epoch).await?;
         if !crate::graph_work::advance(&mut tx, fence).await? {
             tx.commit().await?;
-            return Ok(64);
+            return Ok(false);
         }
         // A copy an unreleased checkpoint pins counts as live: it stays charged
         // and is reconsidered by a later sweep once the checkpoint is released.
-        let candidates=sqlx::query("SELECT c.generation,EXISTS(SELECT 1 FROM graph_marks m WHERE m.root_id=c.root_id AND m.digest=c.digest AND m.scan_id=s.scan_id) OR EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') live FROM object_copies c JOIN graph_scans s ON s.root_id=c.root_id WHERE c.root_id=$1 AND c.state='available' AND c.generation>s.after_key ORDER BY c.generation LIMIT 64")
-            .bind(&fence.root).fetch_all(&mut *tx).await?;
-        let mut marked = 0;
+        let candidates=sqlx::query("SELECT c.generation,EXISTS(SELECT 1 FROM graph_marks m WHERE m.root_id=c.root_id AND m.digest=c.digest AND m.scan_id=s.scan_id) OR EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') live FROM object_copies c JOIN graph_scans s ON s.root_id=c.root_id WHERE c.root_id=$1 AND c.state='available' AND c.generation>s.after_key ORDER BY c.generation LIMIT $2")
+            .bind(&fence.root).bind(SWEEP_BATCH).fetch_all(&mut *tx).await?;
         // The reachability proof and deletion intent share one root transaction.
         for candidate in &candidates {
             if !candidate.get::<bool, _>("live") {
                 mark_copy_deleting(&mut tx, fence, &candidate.get::<String, _>("generation"))
                     .await?;
-                marked += 1;
             }
         }
-        let more = candidates.len() == 64;
+        let more = candidates.len() as i64 == SWEEP_BATCH;
         if more {
             sqlx::query("UPDATE graph_scans SET after_key=$2 WHERE root_id=$1")
                 .bind(&fence.root)
@@ -386,7 +389,7 @@ impl TransferEngine {
                 .await?;
         }
         tx.commit().await?;
-        Ok(if more { 64 } else { marked })
+        Ok(!more)
     }
     /// One bounded recovery pass. The runtime repeats this without extending user
     /// inactivity. An expired worker is reclaimed; an expired session is cleaned.
@@ -434,8 +437,8 @@ impl TransferEngine {
                 self.lifecycle_failure(&fence, &error.0, false).await?;
                 continue;
             }
-            let garbage = match self.collect_unreferenced(&fence).await {
-                Ok(count) => count,
+            let swept = match self.collect_unreferenced(&fence).await {
+                Ok(swept) => swept,
                 Err(error) => {
                     self.lifecycle_failure(&fence, &error.0, false).await?;
                     continue;
@@ -445,7 +448,7 @@ impl TransferEngine {
                 self.lifecycle_failure(&fence, &error.0, false).await?;
                 continue;
             }
-            if terminal && garbage < 64 {
+            if terminal && swept {
                 self.unstage_pinned(&fence).await?;
                 self.writer.release_unused_reservations(&fence).await?;
                 if !self.complete_lifecycle(&fence).await? {

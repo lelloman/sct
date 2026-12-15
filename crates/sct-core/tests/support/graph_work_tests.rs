@@ -10,10 +10,6 @@ use std::collections::BTreeMap;
 async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
     let (w, a, db) = setup().await;
     let r = root(&w, &a, "/graph-work", 4000).await;
-    let fence = w
-        .begin_operation(&a, &r.id, OperationKind::Upload)
-        .await
-        .unwrap();
     let memory = Arc::new(MemoryStore::default());
     let stores = BTreeMap::from([("one".into(), memory as Arc<dyn ObjectStore>)]);
     let e = TransferEngine::new(w.clone(), stores.clone(), 1, 60).unwrap();
@@ -29,11 +25,13 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
     let shared = digest(&body);
     sqlx::query("INSERT INTO content_objects(root_id,digest,kind,length,height,body) VALUES($1,$2,'file',0,0,$3)")
         .bind(r.id.as_str()).bind(&shared).bind(&body).execute(&db).await.unwrap();
-    for i in 0..100 {
+    // More pins and nodes than one seed or expand step handles (1024 and
+    // 2048), so both phases resume across calls.
+    for i in 0..1100 {
         let page = canonical(&DirectoryPage::DirectoryEntries {
             format: 1,
             entries: vec![DirectoryEntry {
-                id: format!("entry-{i:03}").parse().unwrap(),
+                id: format!("entry-{i:04}").parse().unwrap(),
                 name: "shared".parse().unwrap(),
                 kind: EntryKind::File,
                 manifest: shared.parse().unwrap(),
@@ -69,7 +67,7 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
             "INSERT INTO graph_pins(root_id,id,kind,manifest) VALUES($1,$2,'checkpoint',$3)",
         )
         .bind(r.id.as_str())
-        .bind(format!("pin-{i:03}"))
+        .bind(format!("pin-{i:04}"))
         .bind(manifest)
         .execute(&db)
         .await
@@ -83,6 +81,12 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
         .await
         .unwrap();
     let total = body.len() as u64 + 6;
+    // Begun after the 1100-pin setup, so the operation's lease cannot lapse
+    // while the graph is being inserted.
+    let fence = w
+        .begin_operation(&a, &r.id, OperationKind::Upload)
+        .await
+        .unwrap();
     w.reserve_transfer(
         &fence,
         &BTreeMap::from([("pool".parse().unwrap(), total.try_into().unwrap())]),
@@ -138,6 +142,13 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
         "deleted"
     );
     assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM object_copies WHERE state='available'")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT state FROM object_copies WHERE digest=$1")
             .bind(&shared)
             .fetch_one(&db)
@@ -152,7 +163,7 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
             .unwrap(),
         body.len() as i64
     );
-    sqlx::query("DELETE FROM graph_pins WHERE id<>'pin-099'")
+    sqlx::query("DELETE FROM graph_pins WHERE id<>'pin-1099'")
         .execute(&db)
         .await
         .unwrap();

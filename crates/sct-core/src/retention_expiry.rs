@@ -109,7 +109,7 @@ impl TransferEngine {
         }
         // Reclaim payload no longer reachable from any retained version or pin.
         for _ in 0..16 {
-            if self.collect_unreferenced(fence).await? < 64 {
+            if self.collect_unreferenced(fence).await? {
                 self.cleanup_copies(fence).await?;
                 let mut tx = self.writer.transaction().await?;
                 lock_content_root(&mut tx, &fence.root).await?;
