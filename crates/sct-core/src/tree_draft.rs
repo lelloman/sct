@@ -12,6 +12,9 @@ use crate::{
 use sct_protocol::*;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 
+/// How long one advance call keeps stepping a draft's tree work.
+const ADVANCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(crate) async fn check_base(
     db: &mut PgConnection,
     request: &CreateTreeDraftRequest,
@@ -376,7 +379,30 @@ impl TransferEngine {
         self.advance_tree_draft(actor, root, draft).await
     }
 
+    /// Runs initializing and building steps for up to [`ADVANCE_BUDGET`].
+    /// Each step commits on its own, as when a client called once per step,
+    /// but a large tree (tens of thousands of directories) no longer costs a
+    /// round trip and a client poll delay per directory.
     pub async fn advance_tree_draft(
+        &self,
+        actor: &Actor,
+        root: &RootId,
+        draft: &UploadId,
+    ) -> Result<TreeDraftStatus> {
+        let started = std::time::Instant::now();
+        loop {
+            let status = self.advance_step(actor, root, draft).await?;
+            if !matches!(
+                status.phase,
+                TreeDraftPhase::Initializing | TreeDraftPhase::Building
+            ) || started.elapsed() >= ADVANCE_BUDGET
+            {
+                return Ok(status);
+            }
+        }
+    }
+
+    async fn advance_step(
         &self,
         actor: &Actor,
         root: &RootId,
