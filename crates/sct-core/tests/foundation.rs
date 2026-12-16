@@ -1,3 +1,5 @@
+#[path = "support/admission_collection_tests.rs"]
+mod admission_collection_tests;
 #[path = "support/archive_capture_tests.rs"]
 mod archive_capture_tests;
 #[path = "support/archive_catalog_tests.rs"]

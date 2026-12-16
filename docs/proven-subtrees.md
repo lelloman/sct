@@ -162,11 +162,12 @@ in between?
   and policy transitions all need their own operation, so they wait. Lease
   expiry recovers the same operation (`recover_operation`), it does not start
   a second one.
-- **The upload's own GC cannot sweep the plan.** Admission (and `tick` for
-  this operation) runs `collect_unreferenced` under the upload's own
-  operation. The GC seeds include every `open`/`ready`, non-rejected
-  `transfer_sessions.manifest`, so everything reachable from the plan's root,
-  reused subtrees included, is marked live.
+- **The upload's own GC cannot sweep the plan.** Admission, when it collects
+  (see capacity-recovery.md, "Collection"), and `tick` for this operation run
+  `collect_unreferenced` under the upload's own operation. The GC seeds
+  include every `open`/`ready`, non-rejected `transfer_sessions.manifest`,
+  so everything reachable from the plan's root, reused subtrees included, is
+  marked live.
 - **Recovery** expires every open session (`reset_runtime`), so none of them
   can commit.
 
