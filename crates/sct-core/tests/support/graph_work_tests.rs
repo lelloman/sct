@@ -26,7 +26,12 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
     sqlx::query("INSERT INTO content_objects(root_id,digest,kind,length,height,body) VALUES($1,$2,'file',0,0,$3)")
         .bind(r.id.as_str()).bind(&shared).bind(&body).execute(&db).await.unwrap();
     // More pins and nodes than one seed or expand step handles (1024 and
-    // 2048), so both phases resume across calls.
+    // 2048), so both phases resume across calls. Inserted as a few set-based
+    // statements: thousands of single inserts are slow enough under a loaded
+    // test run for the server lease to lapse.
+    let (mut digests, mut kinds, mut bodies) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut parents, mut children) = (Vec::new(), Vec::new());
+    let (mut pin_ids, mut pin_manifests) = (Vec::new(), Vec::new());
     for i in 0..1100 {
         let page = canonical(&DirectoryPage::DirectoryEntries {
             format: 1,
@@ -52,27 +57,45 @@ async fn graph_frontier_resumes_and_shared_tree_roots_protect_copies() {
         })
         .unwrap();
         let manifest = digest(&directory);
-        for (id, kind, bytes) in [
-            (&page_id, "directory_page", &page),
-            (&manifest, "directory", &directory),
-        ] {
-            sqlx::query("INSERT INTO content_objects(root_id,digest,kind,length,height,body) VALUES($1,$2,$3,0,0,$4)")
-                .bind(r.id.as_str()).bind(id).bind(kind).bind(bytes).execute(&db).await.unwrap();
-        }
-        for (parent, child) in [(&manifest, &page_id), (&page_id, &shared)] {
-            sqlx::query("INSERT INTO content_edges(root_id,parent,ordinal,child,logical_length,chunk_count) VALUES($1,$2,0,$3,0,0)")
-                .bind(r.id.as_str()).bind(parent).bind(child).execute(&db).await.unwrap();
-        }
-        sqlx::query(
-            "INSERT INTO graph_pins(root_id,id,kind,manifest) VALUES($1,$2,'checkpoint',$3)",
-        )
-        .bind(r.id.as_str())
-        .bind(format!("pin-{i:04}"))
-        .bind(manifest)
-        .execute(&db)
-        .await
-        .unwrap();
+        digests.extend([page_id.clone(), manifest.clone()]);
+        kinds.extend(["directory_page", "directory"]);
+        bodies.extend([page, directory]);
+        parents.extend([manifest.clone(), page_id.clone()]);
+        children.extend([page_id, shared.clone()]);
+        pin_ids.push(format!("pin-{i:04}"));
+        pin_manifests.push(manifest);
     }
+    sqlx::query(
+        "INSERT INTO content_objects(root_id,digest,kind,length,height,body) \
+         SELECT $1,d,k,0,0,b FROM unnest($2::text[],$3::text[],$4::bytea[]) AS t(d,k,b)",
+    )
+    .bind(r.id.as_str())
+    .bind(&digests)
+    .bind(&kinds)
+    .bind(&bodies)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO content_edges(root_id,parent,ordinal,child,logical_length,chunk_count) \
+         SELECT $1,p,0,c,0,0 FROM unnest($2::text[],$3::text[]) AS t(p,c)",
+    )
+    .bind(r.id.as_str())
+    .bind(&parents)
+    .bind(&children)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO graph_pins(root_id,id,kind,manifest) \
+         SELECT $1,i,'checkpoint',m FROM unnest($2::text[],$3::text[]) AS t(i,m)",
+    )
+    .bind(r.id.as_str())
+    .bind(&pin_ids)
+    .bind(&pin_manifests)
+    .execute(&db)
+    .await
+    .unwrap();
     let orphan = digest(b"orphan");
     sqlx::query("INSERT INTO content_objects(root_id,digest,kind,length) VALUES($1,$2,'chunk',6)")
         .bind(r.id.as_str())
