@@ -55,6 +55,8 @@ mod tree_draft_tests;
 mod tree_publication_tests;
 #[path = "support/tree_read_tests.rs"]
 mod tree_read_tests;
+#[path = "support/tree_reuse_tests.rs"]
+mod tree_reuse_tests;
 use sct_core::{
     auth::Actor,
     backend::{Registry, TestAdapter},

@@ -84,8 +84,14 @@ pub(crate) async fn build_step(db: &mut PgConnection, actor: &Actor, row: &PgRow
             state.get::<String, _>("after_name"),
         )
     } else {
-        let directory:String=sqlx::query_scalar("SELECT e.id FROM draft_entries e WHERE e.root_id=$1 AND e.draft_id=$2 AND e.kind='directory' AND NOT e.built AND NOT e.removed AND NOT EXISTS(SELECT 1 FROM draft_entries c WHERE c.root_id=e.root_id AND c.draft_id=e.draft_id AND c.parent_id=e.id AND c.kind='directory' AND NOT c.removed AND NOT c.built) ORDER BY e.id LIMIT 1")
-            .bind(&root).bind(&draft).fetch_optional(&mut *db).await?.ok_or(Error(ErrorCode::InvalidManifest))?;
+        let directory:Option<String>=sqlx::query_scalar("SELECT e.id FROM draft_entries e WHERE e.root_id=$1 AND e.draft_id=$2 AND e.kind='directory' AND NOT e.built AND NOT e.removed AND NOT EXISTS(SELECT 1 FROM draft_entries c WHERE c.root_id=e.root_id AND c.draft_id=e.draft_id AND c.parent_id=e.id AND c.kind='directory' AND NOT c.removed AND NOT c.built) ORDER BY e.id LIMIT 1")
+            .bind(&root).bind(&draft).fetch_optional(&mut *db).await?;
+        let Some(directory) = directory else {
+            // No edit reached the boundary: the result is the base version.
+            let manifest:String=sqlx::query_scalar("SELECT manifest FROM draft_entries WHERE root_id=$1 AND draft_id=$2 AND id=$3 AND built AND manifest IS NOT NULL")
+                .bind(&root).bind(&draft).bind(row.get::<String,_>("directory_id")).fetch_optional(&mut *db).await?.ok_or(Error(ErrorCode::InvalidManifest))?;
+            return finish(db, row, &manifest).await;
+        };
         sqlx::query(
             "INSERT INTO draft_build_state(root_id,draft_id,directory_id) VALUES($1,$2,$3)",
         )
@@ -293,23 +299,31 @@ async fn next_level(
         .execute(&mut *db)
         .await?;
     if directory == row.get::<String, _>("directory_id") {
-        sqlx::query("UPDATE tree_drafts SET manifest=$2,phase='planning' WHERE id=$1")
-            .bind(&draft)
-            .bind(&digest)
-            .execute(&mut *db)
-            .await?;
-        sqlx::query("INSERT INTO transfer_sessions(id,root_id,operation_id,principal_id,key,request,manifest,expires_at) SELECT id,root_id,operation_id,principal_id,'tree-'||id,request,$2,expires_at FROM tree_drafts WHERE id=$1")
-            .bind(&draft).bind(&digest).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO session_objects(root_id,session_id,digest) VALUES($1,$2,$3)")
-            .bind(&root)
-            .bind(&draft)
-            .bind(digest)
-            .execute(&mut *db)
-            .await?;
-        sqlx::query("UPDATE operations SET phase='planning' WHERE id=$1")
-            .bind(row.get::<String, _>("operation_id"))
-            .execute(&mut *db)
-            .await?;
+        finish(db, row, &digest).await?;
     }
+    Ok(())
+}
+
+/// The boundary's manifest is the draft's tree: planning starts.
+async fn finish(db: &mut PgConnection, row: &PgRow, digest: &str) -> Result<()> {
+    let root: String = row.get("root_id");
+    let draft: String = row.get("id");
+    sqlx::query("UPDATE tree_drafts SET manifest=$2,phase='planning' WHERE id=$1")
+        .bind(&draft)
+        .bind(digest)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("INSERT INTO transfer_sessions(id,root_id,operation_id,principal_id,key,request,manifest,expires_at) SELECT id,root_id,operation_id,principal_id,'tree-'||id,request,$2,expires_at FROM tree_drafts WHERE id=$1")
+        .bind(&draft).bind(digest).execute(&mut *db).await?;
+    sqlx::query("INSERT INTO session_objects(root_id,session_id,digest) VALUES($1,$2,$3)")
+        .bind(&root)
+        .bind(&draft)
+        .bind(digest)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("UPDATE operations SET phase='planning' WHERE id=$1")
+        .bind(row.get::<String, _>("operation_id"))
+        .execute(&mut *db)
+        .await?;
     Ok(())
 }

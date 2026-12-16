@@ -267,3 +267,80 @@ Purge uses the same job status/advance/resume routes and forward-only recovery
 as policy apply. Every logical batch rechecks the stored purge authority.
 Revocation blocks the job and retains root ownership until explicitly resumed
 by an authorized actor. Exact request-key retries return the original job.
+
+## Incremental drafts
+
+A patch over a large tree used to load every base entry into `draft_entries`,
+rebuild every directory and validate every entry, so a nightly batch of a few
+thousand files cost as much as the whole root. A patch draft now loads and
+rebuilds only the directories on the paths its edits touch; every other
+directory keeps its base manifest, unread (migration 29).
+
+**What is loaded.** The boundary starts as one row carrying the base manifest,
+*unexpanded* and built. Expanding a base directory reads its base pages and
+inserts its children; child directories arrive unexpanded, with their base
+manifest, still built. An edit expands:
+
+- for `Remove` or an `Existing` upsert, every directory from the boundary down
+  to the entry's base parent, so the entry has its row;
+- for any upsert, the new parent and the directories above it.
+
+An expanded directory is rebuilt from its children. An unexpanded one, moved or
+renamed or not, is an opaque child: its parent's page takes its manifest,
+length and chunk count from the base manifest, as for any child. A draft with
+no edits rebuilds nothing; its tree is the base manifest. A complete
+replacement still walks its whole base, since it removes every entry it does
+not name.
+
+**Finding an entry.** Edits name entries by identity, and no catalog row says
+where a snapshot entry lives. `tree_index` records, for the current version of
+each atomic directory, every entry's parent (`tree_index_state` names the
+version). A draft follows it up from the entry to the boundary, then expands
+that path top down from the base pages. The index is a hint only: what a draft
+loads always comes from the base version's pages, and an index that is wrong
+can only make an entry not found (the edit fails as for an unknown entry) or,
+when validation meets a live entry below an unexpanded directory, cause that
+subtree to be loaded in full. The commit that publishes a draft moves the
+index to the new version in the same transaction: rows the draft touched get
+their new parent, removed rows and everything indexed below them are deleted.
+Other entries kept their base parent. A draft over a base the index does not
+describe (the first one after the upgrade, or after a commit that could not
+update it) walks its whole base, as before, and rebuilds the index
+in the same bounded steps; it is then complete for that version, even if the
+draft is aborted. Only one draft can own a root, so nothing else writes the
+index meanwhile.
+
+**Why untouched subtrees are safe to carry.** The base is the current committed
+version: creation, every build step and commit recheck that. Its manifests and
+pages were canonical, size- and fanout-bounded, totals-checked, free of
+duplicate identities and cycles when built, and admission validated its whole
+graph (reused afterwards only while proven, see `proven-subtrees.md`). Bodies
+are immutable. Each check that validation and the build made per entry still
+holds for an unloaded subtree, or is still made:
+
+- *Names, case and conflicts*: unchanged inside it; any new or moved name lands
+  in an expanded directory, where the unique name index sees all siblings.
+- *Identities*: an `Existing` identity must have a row, and rows of base
+  entries come only from expanding their base parent, so an entry cannot be
+  present twice. New identities are minted fresh.
+- *Cycles and connectivity*: an edit that moves a directory loads the path to
+  its new parent, so every entry on a cycle has a row and validation walks it.
+  Validation also requires every ancestor of a live row to be expanded.
+- *Removal*: a removed directory takes its unloaded subtree with it; Delete is
+  required as before, since removal needs a `Remove` edit.
+- *Path length*: a rename or move lengthens every path below. The index keeps
+  `bound`, at least the longest path below the boundary in its version.
+  Validation gives an unexpanded directory with base length `b` and new length
+  `n` a reach of `n + bound - b`, which bounds every path below it. If boundary
+  length plus reach exceeds 4096, the subtree is loaded in full and every entry
+  is checked exactly. The commit stores the largest reach as the new `bound`.
+  A boundary moved deeper since the base is covered the same way, as reach is
+  checked against the current boundary length.
+
+Expansion during an edit is synchronous: an edit page's cost is the pages of
+the directories it opens. `processed_entries` counts the base entries loaded.
+The initial walk of an eager draft and any full subtree load during validation
+are bounded work items as before; validation runs after any expansion it
+queued, then makes one more pass for rows inserted before its cursor.
+Checkpoint recovery restores the index with the catalog it
+belongs to (checkpoint schema version 29).

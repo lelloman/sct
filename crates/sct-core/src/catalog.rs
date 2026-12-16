@@ -222,6 +222,13 @@ impl Catalog {
                 include_str!("../migrations/0028_proven_subtrees.sql").into(),
                 false,
             ),
+            sqlx::migrate::Migration::new(
+                29,
+                "tree_reuse".into(),
+                sqlx::migrate::MigrationType::Simple,
+                include_str!("../migrations/0029_tree_reuse.sql").into(),
+                false,
+            ),
         ];
         let migrator = sqlx::migrate::Migrator {
             migrations: migrations.into(),
