@@ -106,6 +106,11 @@ pub(crate) async fn check_target(
     )?;
     Ok(policy)
 }
+/// Plan objects one expand statement handles. Each has at most
+/// `MANIFEST_FANOUT` (1024) children, so a statement touches at most 256k edges.
+const PLAN_BATCH: i64 = 256;
+/// Expand statements per call, so one call expands at most 1024 objects.
+const PLAN_ROUNDS: usize = 4;
 impl TransferEngine {
     pub async fn create_upload(
         &self,
@@ -299,20 +304,26 @@ impl TransferEngine {
         let mut tx = self.writer.transaction().await?;
         lock_content_root(&mut tx, &s.root).await?;
         check_fence(&mut tx, &s.fence, self.writer.epoch).await?;
-        let rows=sqlx::query("SELECT o.* FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.session_id=$1 AND p.root_id=$2 AND NOT p.expanded ORDER BY p.digest LIMIT 64").bind(&s.id).bind(&s.root).fetch_all(&mut *tx).await?;
-        for row in rows {
-            let hash: String = row.get("digest");
-            let kind: String = row.get("kind");
-            if kind != "chunk" {
-                require(
-                    row.get::<Option<Vec<u8>>, _>("body").is_some(),
-                    ErrorCode::InvalidManifest,
-                )?;
+        // Expand a bounded set of plan objects per statement. Objects are
+        // immutable, so an object's children are added once; a child already in
+        // the plan keeps its state, and the batch is marked expanded below.
+        for _ in 0..PLAN_ROUNDS {
+            let rows=sqlx::query("SELECT p.digest,(o.kind<>'chunk' AND o.body IS NULL) bodiless FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.session_id=$1 AND p.root_id=$2 AND NOT p.expanded ORDER BY p.digest LIMIT $3").bind(&s.id).bind(&s.root).bind(PLAN_BATCH).fetch_all(&mut *tx).await?;
+            if rows.is_empty() {
+                break;
             }
-            let valid:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM content_edges e JOIN content_objects c ON c.root_id=e.root_id AND c.digest=e.child WHERE e.root_id=$1 AND e.parent=$2 AND (e.logical_length<>c.length OR e.chunk_count<>CASE WHEN c.kind='chunk' THEN 1 ELSE (SELECT COALESCE(sum(x.chunk_count),0) FROM content_edges x WHERE x.root_id=c.root_id AND x.parent=c.digest) END))").bind(&s.root).bind(&hash).fetch_one(&mut *tx).await?;
+            require(
+                !rows.iter().any(|r| r.get::<bool, _>("bodiless")),
+                ErrorCode::InvalidManifest,
+            )?;
+            let next: Vec<String> = rows.iter().map(|r| r.get("digest")).collect();
+            // Every edge from the batch must carry its child's length, and one
+            // chunk for a chunk child or the sum of the child's own edges
+            // otherwise. Each sum is computed once per distinct child.
+            let valid:bool=sqlx::query_scalar("WITH e AS MATERIALIZED (SELECT child,logical_length,chunk_count FROM content_edges WHERE root_id=$1 AND parent=ANY($2)), c AS MATERIALIZED (SELECT digest,kind,length FROM content_objects WHERE root_id=$1 AND digest IN (SELECT child FROM e)), n AS (SELECT parent,sum(chunk_count) total FROM content_edges WHERE root_id=$1 AND parent IN (SELECT digest FROM c WHERE kind<>'chunk') GROUP BY parent) SELECT NOT EXISTS(SELECT 1 FROM e JOIN c ON c.digest=e.child LEFT JOIN n ON n.parent=c.digest WHERE e.logical_length<>c.length OR e.chunk_count<>CASE WHEN c.kind='chunk' THEN 1 ELSE COALESCE(n.total,0) END)").bind(&s.root).bind(&next).fetch_one(&mut *tx).await?;
             require(valid, ErrorCode::InvalidManifest)?;
-            sqlx::query("INSERT INTO session_objects(root_id,session_id,digest) SELECT root_id,$1,child FROM content_edges WHERE root_id=$2 AND parent=$3 ON CONFLICT DO NOTHING").bind(&s.id).bind(&s.root).bind(&hash).execute(&mut *tx).await?;
-            sqlx::query("UPDATE session_objects SET expanded=true WHERE root_id=$1 AND session_id=$2 AND digest=$3").bind(&s.root).bind(&s.id).bind(hash).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO session_objects(root_id,session_id,digest) SELECT DISTINCT $2,$1,child FROM content_edges WHERE root_id=$2 AND parent=ANY($3) ON CONFLICT DO NOTHING").bind(&s.id).bind(&s.root).bind(&next).execute(&mut *tx).await?;
+            sqlx::query("UPDATE session_objects SET expanded=true WHERE root_id=$1 AND session_id=$2 AND digest=ANY($3)").bind(&s.root).bind(&s.id).bind(&next).execute(&mut *tx).await?;
         }
         let complete:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM session_objects WHERE root_id=$1 AND session_id=$2 AND NOT expanded)").bind(&s.root).bind(&s.id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
