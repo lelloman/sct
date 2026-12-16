@@ -32,6 +32,8 @@ mod mirror_repair_tests;
 mod move_tests;
 #[path = "support/observability_tests.rs"]
 mod observability_tests;
+#[path = "support/plan_expansion_tests.rs"]
+mod plan_expansion_tests;
 #[path = "support/policy_preview_tests.rs"]
 mod policy_preview_tests;
 #[path = "support/recovery_tests.rs"]
