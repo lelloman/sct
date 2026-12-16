@@ -28,10 +28,15 @@ pub(crate) struct PoolDemand {
     pub retained_used: u64,
     pub retained_capacity: u64,
 }
+/// Projected unique bytes, per-pool demand, and whether the root holds
+/// garbage: an available copy that nothing in `prelive` reaches and no
+/// unreleased checkpoint pins. The GC marks a superset of `prelive` (it also
+/// seeds every open session and draft) and spares checkpoint-pinned copies, so
+/// without garbage a complete sweep would mark nothing deleting.
 pub(crate) async fn inventory(
     db: &mut PgConnection,
     s: &Session,
-) -> Result<(u64, Vec<PoolDemand>)> {
+) -> Result<(u64, Vec<PoolDemand>, bool)> {
     let quota_sql = format!(
         "{} SELECT COALESCE(sum(o.length),0)::bigint FROM content_objects o JOIN projected p ON p.digest=o.digest WHERE o.root_id=$1 AND o.kind='chunk'",
         graphs()
@@ -45,8 +50,10 @@ pub(crate) async fn inventory(
     // aggregate FILTER an EXISTS stays a correlated subplan that rescans the
     // recursive CTE for every copy, which on a large root holds this
     // transaction, and the lease row it shares, for minutes.
+    // The garbage count is an aggregate for the same reason: an EXISTS would
+    // invite a fast-start plan that probes the CTE per copy.
     let sql = format!(
-        "{}, incoming AS (SELECT b.pool_id,COALESCE(sum(CASE WHEN o.kind='chunk' THEN o.length ELSE octet_length(o.body) END),0)::bigint bytes FROM root_backends rb JOIN backends b ON b.id=rb.backend_id JOIN session_objects p ON p.root_id=rb.root_id AND p.session_id=$2 JOIN content_objects o ON o.root_id=p.root_id AND o.digest=p.digest WHERE rb.root_id=$1 AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=o.root_id AND c.digest=o.digest AND c.backend_id=b.id AND c.state='available') GROUP BY b.pool_id), outgoing AS (SELECT b.pool_id,COALESCE(sum(c.bytes) FILTER(WHERE l.digest IS NOT NULL AND j.digest IS NULL),0)::bigint bytes,COALESCE(sum(c.bytes) FILTER(WHERE l.digest IS NULL),0)::bigint reclaimable FROM object_copies c JOIN backends b ON b.id=c.backend_id JOIN allocations a ON a.id=c.allocation_id LEFT JOIN (SELECT DISTINCT digest FROM prelive) l ON l.digest=c.digest LEFT JOIN (SELECT DISTINCT digest FROM projected) j ON j.digest=c.digest WHERE c.root_id=$1 AND a.root_id=$1 AND c.state='available' GROUP BY b.pool_id) SELECT a.pool_id,a.occupied retained_used,a.capacity retained_capacity,s.capacity-s.occupied-s.reserved staging_free,COALESCE(i.bytes,0) incoming,COALESCE(o.bytes,0) outgoing,COALESCE(o.reclaimable,0) reclaimable,(SELECT COALESCE(sum(x.reserved),0)::bigint FROM allocations x WHERE x.pool_id=a.pool_id) reserved FROM allocations a JOIN allocations s ON s.pool_id=a.pool_id AND s.root_id IS NULL LEFT JOIN incoming i ON i.pool_id=a.pool_id LEFT JOIN outgoing o ON o.pool_id=a.pool_id WHERE a.root_id=$1 ORDER BY a.pool_id",
+        "{}, incoming AS (SELECT b.pool_id,COALESCE(sum(CASE WHEN o.kind='chunk' THEN o.length ELSE octet_length(o.body) END),0)::bigint bytes FROM root_backends rb JOIN backends b ON b.id=rb.backend_id JOIN session_objects p ON p.root_id=rb.root_id AND p.session_id=$2 JOIN content_objects o ON o.root_id=p.root_id AND o.digest=p.digest WHERE rb.root_id=$1 AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=o.root_id AND c.digest=o.digest AND c.backend_id=b.id AND c.state='available') GROUP BY b.pool_id), outgoing AS (SELECT b.pool_id,COALESCE(sum(c.bytes) FILTER(WHERE l.digest IS NOT NULL AND j.digest IS NULL),0)::bigint bytes,COALESCE(sum(c.bytes) FILTER(WHERE l.digest IS NULL),0)::bigint reclaimable FROM object_copies c JOIN backends b ON b.id=c.backend_id JOIN allocations a ON a.id=c.allocation_id LEFT JOIN (SELECT DISTINCT digest FROM prelive) l ON l.digest=c.digest LEFT JOIN (SELECT DISTINCT digest FROM projected) j ON j.digest=c.digest WHERE c.root_id=$1 AND a.root_id=$1 AND c.state='available' GROUP BY b.pool_id), garbage AS (SELECT count(*) copies FROM object_copies c LEFT JOIN (SELECT DISTINCT digest FROM prelive) l ON l.digest=c.digest WHERE c.root_id=$1 AND c.state='available' AND l.digest IS NULL AND NOT EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released')) SELECT (SELECT copies>0 FROM garbage) garbage,a.pool_id,a.occupied retained_used,a.capacity retained_capacity,s.capacity-s.occupied-s.reserved staging_free,COALESCE(i.bytes,0) incoming,COALESCE(o.bytes,0) outgoing,COALESCE(o.reclaimable,0) reclaimable,(SELECT COALESCE(sum(x.reserved),0)::bigint FROM allocations x WHERE x.pool_id=a.pool_id) reserved FROM allocations a JOIN allocations s ON s.pool_id=a.pool_id AND s.root_id IS NULL LEFT JOIN incoming i ON i.pool_id=a.pool_id LEFT JOIN outgoing o ON o.pool_id=a.pool_id WHERE a.root_id=$1 ORDER BY a.pool_id",
         graphs()
     );
     let rows = sqlx::query(&sql)
@@ -54,6 +61,8 @@ pub(crate) async fn inventory(
         .bind(&s.id)
         .fetch_all(db)
         .await?;
+    // No pool rows leaves garbage unknown: collect, as before.
+    let garbage = rows.first().is_none_or(|r| r.get::<bool, _>("garbage"));
     Ok((
         unique as u64,
         rows.iter()
@@ -68,23 +77,28 @@ pub(crate) async fn inventory(
                 retained_capacity: r.get::<i64, _>("retained_capacity") as u64,
             })
             .collect(),
+        garbage,
     ))
 }
+/// With `reclaim`, space held by unreferenced copies counts as free, because
+/// collection will release it before the reservation.
 fn fits(
     unique: u64,
     quota: u64,
     pools: &[PoolDemand],
     available: &BTreeMap<String, u64>,
+    reclaim: bool,
 ) -> Result<()> {
     require(unique <= quota, ErrorCode::QuotaExhausted)?;
     for p in pools {
+        let reclaimable = if reclaim { p.reclaimable } else { 0 };
         require(
             p.incoming.max(p.outgoing) <= p.staging_free,
             ErrorCode::StagingExhausted,
         )?;
         require(
             p.retained_used
-                .saturating_sub(p.reclaimable)
+                .saturating_sub(reclaimable)
                 .saturating_add(p.incoming)
                 .saturating_sub(p.outgoing)
                 <= p.retained_capacity,
@@ -92,10 +106,7 @@ fn fits(
         )?;
         if let Some(free) = available.get(&p.pool) {
             require(
-                p.incoming
-                    <= free
-                        .saturating_sub(p.reserved)
-                        .saturating_add(p.reclaimable),
+                p.incoming <= free.saturating_sub(p.reserved).saturating_add(reclaimable),
                 ErrorCode::DestinationCapacity,
             )?;
         }
@@ -186,8 +197,11 @@ impl TransferEngine {
         if !self.expand_plan(&s).await? {
             return self.upload_status(actor, root, upload).await;
         }
-        if s.phase == "reclaiming" {
-            return self.finish_reclamation(actor, root, upload, &s).await;
+        if s.phase == "reclaiming" || s.phase == "reserving" {
+            let collect = s.phase == "reclaiming";
+            return self
+                .finish_reclamation(actor, root, upload, &s, collect)
+                .await;
         }
         let available = self.probe_pools(&s.root).await?;
         let mut tx = self.writer.transaction().await?;
@@ -199,12 +213,18 @@ impl TransferEngine {
             .bind(&s.root)
             .fetch_one(&mut *tx)
             .await?;
-        let (mut unique, mut pools) = inventory(&mut tx, &s).await?;
+        let (mut unique, mut pools, garbage) = inventory(&mut tx, &s).await?;
         // History deletion cannot enlarge the dedicated staging allocation.
         for p in &pools {
             require(p.incoming <= p.staging_free, ErrorCode::StagingExhausted)?;
         }
-        let mut fit = fits(unique, quota as u64, &pools, &available);
+        let mut fit = fits(unique, quota as u64, &pools, &available, true);
+        // Collect garbage only when there is some, or space must be reclaimed.
+        // Otherwise a complete sweep would mark nothing deleting, and walking
+        // every retained graph would only delay the upload.
+        let retiring:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM transfer_retire WHERE session_id=$1 AND reason='admission')").bind(&s.id).fetch_one(&mut *tx).await?;
+        let collect =
+            garbage || retiring || fits(unique, quota as u64, &pools, &available, false).is_err();
         if fit.is_err() {
             let cursor: Option<String> =
                 sqlx::query_scalar("SELECT cursor FROM transfer_sessions WHERE id=$1")
@@ -241,8 +261,8 @@ impl TransferEngine {
                     continue;
                 }
                 sqlx::query("INSERT INTO transfer_retire(root_id,session_id,version_id,reason) VALUES($1,$2,$3,'admission') ON CONFLICT(root_id,session_id,version_id) DO UPDATE SET reason='admission'").bind(&s.root).bind(&s.id).bind(candidate.get::<String,_>("id")).execute(&mut *tx).await?;
-                (unique, pools) = inventory(&mut tx, &s).await?;
-                fit = fits(unique, quota as u64, &pools, &available);
+                (unique, pools, _) = inventory(&mut tx, &s).await?;
+                fit = fits(unique, quota as u64, &pools, &available, true);
                 if fit.is_ok() {
                     break;
                 }
@@ -252,12 +272,14 @@ impl TransferEngine {
                 return self.upload_status(actor, root, upload).await;
             }
         }
-        sqlx::query("UPDATE operations SET phase='reclaiming' WHERE id=$1")
+        sqlx::query("UPDATE operations SET phase=$2 WHERE id=$1")
             .bind(&s.fence.id)
+            .bind(if collect { "reclaiming" } else { "reserving" })
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.finish_reclamation(actor, root, upload, &s).await
+        self.finish_reclamation(actor, root, upload, &s, collect)
+            .await
     }
     async fn finish_reclamation(
         &self,
@@ -265,6 +287,7 @@ impl TransferEngine {
         root: &RootId,
         upload: &UploadId,
         s: &Session,
+        collect: bool,
     ) -> Result<TransferStatus> {
         let mut tx = self.writer.transaction().await?;
         authorize(&mut tx, actor, root.as_str(), Capability::Write).await?;
@@ -299,7 +322,13 @@ impl TransferEngine {
         }
         let more:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM transfer_retire WHERE session_id=$1 AND reason='admission' AND NOT applied)").bind(&s.id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        let swept = self.collect_unreferenced(&s.fence).await?;
+        // Without collection (phase `reserving`) there are no admission
+        // retirements, so `more` is false.
+        let swept = if collect || more {
+            self.collect_unreferenced(&s.fence).await?
+        } else {
+            true
+        };
         self.cleanup_copies(&s.fence).await?;
         if more || !swept {
             return self.upload_status(actor, root, upload).await;
@@ -320,8 +349,20 @@ impl TransferEngine {
             .bind(&s.root)
             .fetch_one(&mut *tx)
             .await?;
-        let (unique, pools) = inventory(&mut tx, s).await?;
-        fits(unique, quota as u64, &pools, &available)?;
+        let (unique, pools, _) = inventory(&mut tx, s).await?;
+        // Without collection nothing was reclaimed, so only space free now can
+        // admit the upload. Admission chose not to collect because the upload
+        // fit that way; if it no longer does, decide again from the start,
+        // which may collect, retire history or reject like any admission.
+        if !collect && fits(unique, quota as u64, &pools, &available, false).is_err() {
+            sqlx::query("UPDATE operations SET phase='admission' WHERE id=$1")
+                .bind(&s.fence.id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return self.upload_status(actor, root, upload).await;
+        }
+        fits(unique, quota as u64, &pools, &available, collect)?;
         for p in pools {
             let n = p.incoming.max(p.outgoing) as i64;
             let allocation:String=sqlx::query_scalar("UPDATE allocations SET reserved=reserved+$2 WHERE pool_id=$1 AND root_id IS NULL AND capacity-reserved-occupied >= $2 RETURNING id").bind(&p.pool).bind(n).fetch_optional(&mut *tx).await?.ok_or(Error(ErrorCode::StagingExhausted))?;

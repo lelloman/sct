@@ -71,6 +71,35 @@ failed upload does not reverse already committed reclamation. Backend deletion
 failure ends a bounded attempt with inspectable pending cleanup, not an infinite
 request or a fictitious capacity credit.
 
+### Collection
+
+Collection is the restartable mark/sweep in `graph_work.rs` and
+`transfer_io.rs` `collect_unreferenced`: it marks everything reachable from
+retained versions, read and graph pins, open sessions and drafts, then marks
+every other available copy `deleting` (sparing copies an unreleased checkpoint
+pins). Marking walks every retained graph of the root, so it costs time in
+proportion to the whole root, not the upload.
+
+Admission collects only when it can matter. Its inventory query, which already
+walks the graphs for quota, also counts garbage: available copies of the root
+that nothing in `prelive` (live versions, this upload, read and graph pins)
+reaches and no unreleased checkpoint pins. The collector's live set contains
+`prelive`, so without garbage a complete sweep would mark nothing. Admission
+collects when there is garbage, when this upload retires history
+(`transfer_retire` reason `admission`), or when the upload does not fit without
+counting reclaimable space; the operation phase is then `reclaiming`, exactly as
+before. Otherwise the phase is `reserving`: admission skips collection and
+reserves after checking, with the root lock held, that the upload still fits
+with no reclaimable credit. If it no longer does, the phase returns to
+`admission` and the next call decides again.
+
+Skipping never makes collection less safe: it adds no sweep, and every sweep
+still runs under the root's single live operation and lock with the full live
+set. Garbage is still collected: retention expiry, purge and policy transitions
+collect before they finish, the transfer worker sweeps each live upload
+operation, and garbage that remains (for example copies a released checkpoint
+stops pinning) is found by the next admission, which collects it first.
+
 ## Durable transition table
 
 | Phase | Transaction before I/O | I/O | Transaction after I/O / recovery |

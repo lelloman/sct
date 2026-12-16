@@ -49,6 +49,9 @@ Shared chunks may prevent retirement from freeing bytes. Capacity is released
 only after exact-generation physical cleanup is confirmed. Irreducible limits
 are rejected before retirement. **Pruning is irreversible even if the upload is
 later aborted or fails.** It never prunes unrelated roots.
+Admission sweeps unreferenced copies only when the root has some or the upload
+needs reclaimed space; an upload that fits a garbage-free root is reserved
+without a mark/sweep pass ([capacity recovery](capacity-recovery.md#collection)).
 
 Publication requires all immutable objects to have verified required copies and
 rechecks authority, target and policy revisions. It atomically creates the new
