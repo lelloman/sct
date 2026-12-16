@@ -38,7 +38,10 @@ impl TransferEngine {
         lock_content_root(&mut tx, &s.root).await?;
         authorize(&mut tx, actor, &s.root, Capability::Write).await?;
         check_fence(&mut tx, &s.fence, self.writer.epoch).await?;
-        let length:Option<i64>=sqlx::query_scalar("SELECT o.length FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.session_id=$1 AND p.root_id=$2 AND p.digest=$3 AND o.kind='chunk'").bind(&s.id).bind(&s.root).bind(chunk.as_str()).fetch_optional(&mut *tx).await?;
+        // A chunk below a subtree the plan reused as proven is not in the plan,
+        // but it already has every copy: accepting it writes nothing, which
+        // keeps a client that re-sends such chunks working.
+        let length:Option<i64>=sqlx::query_scalar("SELECT o.length FROM content_objects o WHERE o.root_id=$2 AND o.digest=$3 AND o.kind='chunk' AND (EXISTS(SELECT 1 FROM session_objects p WHERE p.root_id=o.root_id AND p.session_id=$1 AND p.digest=o.digest) OR NOT EXISTS(SELECT 1 FROM root_backends rb WHERE rb.root_id=o.root_id AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=o.root_id AND c.digest=o.digest AND c.backend_id=rb.backend_id AND c.state='available')))").bind(&s.id).bind(&s.root).bind(chunk.as_str()).fetch_optional(&mut *tx).await?;
         Ok(length.ok_or(Error(ErrorCode::InvalidRequest))? as u64)
     }
     pub async fn missing_chunks(

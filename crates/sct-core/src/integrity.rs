@@ -121,6 +121,9 @@ impl TransferEngine {
         lock_content_root(&mut tx, &claim.fence.root).await?;
         check_fence(&mut tx, &claim.fence, self.writer.epoch).await?;
         sqlx::query("INSERT INTO integrity_findings(id,root_id,job_id,backend_id,digest,generation,kind) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(id()).bind(&claim.fence.root).bind(&claim.job).bind(backend).bind(digest).bind(generation).bind(json(&kind)?.as_str().unwrap()).execute(&mut *tx).await?;
+        // Whatever the finding, the object can no longer be taken as verified,
+        // nor can any subtree that holds it.
+        content_catalog::invalidate_proofs(&mut tx, &claim.fence.root, &[digest.into()]).await?;
         tx.commit().await?;
         Ok(())
     }

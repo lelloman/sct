@@ -10,7 +10,29 @@ use crate::{
     upload::UploadRequest,
 };
 use sct_protocol::*;
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
+
+/// In the commit transaction, after every plan object was found to have all
+/// its copies: recheck that each object the plan reused as proven still is,
+/// then prove every object the plan expanded (docs/proven-subtrees.md).
+async fn prove_plan(db: &mut PgConnection, root: &str, session: &str) -> Result<()> {
+    // Lost proofs cannot happen while this upload owns the root; if one did,
+    // the reused subtree's copies were never checked, so refuse to publish.
+    let lost:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.root_id=$1 AND p.session_id=$2 AND p.proven AND o.proven_at IS NULL)").bind(root).bind(session).fetch_one(&mut *db).await?;
+    require(!lost, ErrorCode::IntegrityFailure)?;
+    // A copy an integrity scan flagged still reads as available, so a plan
+    // that holds one proves nothing: it is checked in full next time.
+    let flagged:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN integrity_findings f ON f.root_id=p.root_id AND f.digest=p.digest WHERE p.root_id=$1 AND p.session_id=$2 AND NOT f.repaired)").bind(root).bind(session).fetch_one(&mut *db).await?;
+    if flagged {
+        return Ok(());
+    }
+    // A reused subtree was verified no later than its own proof, so the new
+    // proof takes the oldest reused one: proven_at stays a lower bound on the
+    // last verification of everything below, and the age limit still forces
+    // every subtree to be re-verified.
+    sqlx::query("WITH at AS (SELECT LEAST(clock_timestamp(),min(o.proven_at)) at FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.root_id=$1 AND p.session_id=$2 AND p.proven) UPDATE content_objects o SET proven_at=GREATEST(o.proven_at,at.at) FROM at,session_objects p WHERE p.root_id=$1 AND p.session_id=$2 AND NOT p.proven AND o.root_id=p.root_id AND o.digest=p.digest").bind(root).bind(session).execute(&mut *db).await?;
+    Ok(())
+}
 
 impl TransferEngine {
     pub async fn commit_upload(
@@ -41,6 +63,7 @@ impl TransferEngine {
         let policy = s.check_target(&mut tx, actor).await?.policy;
         let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.session_id=$1 AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available'))").bind(&s.id).fetch_one(&mut *tx).await?;
         require(!missing, ErrorCode::IntegrityFailure)?;
+        prove_plan(&mut tx, &s.root, &s.id).await?;
         let sql = format!(
             "{} SELECT COALESCE(sum(o.length),0)::bigint FROM projected p JOIN content_objects o ON o.root_id=$1 AND o.digest=p.digest WHERE o.kind='chunk'",
             graphs()
