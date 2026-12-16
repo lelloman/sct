@@ -60,6 +60,7 @@ mod retention_expiry;
 mod tree_build;
 mod tree_catalog;
 mod tree_draft;
+mod tree_index;
 
 mod purge;
 

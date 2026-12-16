@@ -8,6 +8,7 @@ use crate::{
     roots::{json, lock_root, remember, replay, revision},
     transfer_io::TransferEngine,
     tree_catalog::metadata,
+    tree_index::{import_entries, materialize, open_parent},
 };
 use sct_protocol::*;
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -137,18 +138,39 @@ impl TransferEngine {
         sqlx::query("INSERT INTO tree_drafts(id,root_id,directory_id,operation_id,principal_id,key,request,base_version_id,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+make_interval(secs=>$9))")
             .bind(&draft).bind(root.as_str()).bind(request.base.directory_id.as_str()).bind(&operation).bind(&actor.principal)
             .bind(request.idempotency_key.as_str()).bind(json(request)?).bind(request.base.base_version_id.as_ref().map(|v|v.as_str())).bind(self.expiry_seconds as f64).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO draft_entries(root_id,draft_id,id,name,kind,origin) VALUES($1,$2,$3,'root','directory','base')")
-            .bind(root.as_str()).bind(&draft).bind(request.base.directory_id.as_str()).execute(&mut *tx).await?;
-        if let Some(base) = &request.base.base_version_id {
-            let manifest:String=sqlx::query_scalar("SELECT manifest FROM file_versions WHERE root_id=$1 AND id=$2 AND entry_id=$3 AND kind='directory' AND NOT retired")
-                .bind(root.as_str()).bind(base.as_str()).bind(request.base.directory_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(Error(ErrorCode::RevisionConflict))?;
-            sqlx::query("INSERT INTO tree_work(root_id,draft_id,kind,entry_id,manifest) VALUES($1,$2,'directory',$3,$4)")
-                .bind(root.as_str()).bind(&draft).bind(request.base.directory_id.as_str()).bind(manifest).execute(&mut *tx).await?;
-        } else {
-            sqlx::query("UPDATE tree_drafts SET phase='editing' WHERE id=$1")
+        let base = match &request.base.base_version_id {
+            Some(base) => Some(sqlx::query_scalar::<_, String>("SELECT manifest FROM file_versions WHERE root_id=$1 AND id=$2 AND entry_id=$3 AND kind='directory' AND NOT retired")
+                .bind(root.as_str()).bind(base.as_str()).bind(request.base.directory_id.as_str()).fetch_optional(&mut *tx).await?.ok_or(Error(ErrorCode::RevisionConflict))?),
+            None => None,
+        };
+        // The boundary starts as its base version, unexpanded and built.
+        sqlx::query("INSERT INTO draft_entries(root_id,draft_id,id,name,kind,origin,manifest,expanded,built,base_length) VALUES($1,$2,$3,'root','directory','base',$4,$5,$6,0)")
+            .bind(root.as_str()).bind(&draft).bind(request.base.directory_id.as_str()).bind(&base).bind(base.is_none()).bind(base.is_some()).execute(&mut *tx).await?;
+        let indexed = crate::tree_index::prepare(
+            &mut tx,
+            root.as_str(),
+            request.base.directory_id.as_str(),
+            &draft,
+            request.base.base_version_id.as_ref().map(|v| v.as_str()),
+        )
+        .await?;
+        // A patch over an indexed base loads base directories only as edits
+        // reach them. Otherwise the draft walks its whole base, as a
+        // complete replacement removes every base entry it does not name.
+        let lazy = indexed && request.base.mode == DraftMode::Patch;
+        if lazy {
+            sqlx::query("UPDATE tree_drafts SET lazy=true WHERE id=$1")
                 .bind(&draft)
                 .execute(&mut *tx)
                 .await?;
+        } else if let Some(manifest) = &base {
+            sqlx::query("INSERT INTO tree_work(root_id,draft_id,kind,entry_id,manifest) VALUES($1,$2,'directory',$3,$4)")
+                .bind(root.as_str()).bind(&draft).bind(request.base.directory_id.as_str()).bind(manifest).execute(&mut *tx).await?;
+        }
+        let started = sqlx::query("UPDATE tree_drafts SET phase='editing' WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM tree_work WHERE draft_id=$1)")
+            .bind(&draft).execute(&mut *tx).await?.rows_affected();
+        if started == 1 {
+            crate::tree_index::complete(&mut tx, &draft).await?;
         }
         tx.commit().await?;
         self.tree_draft_status(actor, root, &draft.parse()?).await
@@ -254,7 +276,8 @@ impl TransferEngine {
                         ErrorCode::InvalidRequest,
                     )?;
                     authorize(&mut tx, actor, root.as_str(), Capability::Delete).await?;
-                    let n=sqlx::query("UPDATE draft_entries SET removed=true WHERE root_id=$1 AND draft_id=$2 AND id=$3")
+                    materialize(&mut tx, root.as_str(), draft.as_str(), entry_id.as_str()).await?;
+                    let n=sqlx::query("UPDATE draft_entries SET removed=true,touched=true WHERE root_id=$1 AND draft_id=$2 AND id=$3")
                         .bind(root.as_str()).bind(draft.as_str()).bind(entry_id.as_str()).execute(&mut *tx).await?.rows_affected();
                     require(n == 1, ErrorCode::NotFound)?;
                     sqlx::query("UPDATE tree_drafts SET requires_delete=true WHERE id=$1")
@@ -277,6 +300,11 @@ impl TransferEngine {
                         entry_id.as_str() != row.get::<String, _>("directory_id"),
                         ErrorCode::InvalidRequest,
                     )?;
+                    if origin == "base" {
+                        materialize(&mut tx, root.as_str(), draft.as_str(), entry_id.as_str())
+                            .await?;
+                    }
+                    open_parent(&mut tx, root.as_str(), draft.as_str(), parent_id.as_str()).await?;
                     let prior=sqlx::query("SELECT kind,origin FROM draft_entries WHERE root_id=$1 AND draft_id=$2 AND id=$3")
                         .bind(root.as_str()).bind(draft.as_str()).bind(entry_id.as_str()).fetch_optional(&mut *tx).await?;
                     let kind = if *entry_kind == EntryKind::File {
@@ -301,7 +329,9 @@ impl TransferEngine {
                     } else {
                         None
                     };
-                    sqlx::query("INSERT INTO draft_entries(root_id,draft_id,id,parent_id,name,kind,manifest,origin) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(root_id,draft_id,id) DO UPDATE SET parent_id=$4,name=$5,manifest=$7,removed=false,built=false")
+                    sqlx::query("INSERT INTO draft_entries(root_id,draft_id,id,parent_id,name,kind,manifest,origin,touched) VALUES($1,$2,$3,$4,$5,$6,$7,$8,true) ON CONFLICT(root_id,draft_id,id) DO UPDATE SET parent_id=$4,name=$5,removed=false,touched=true,
+                        manifest=CASE WHEN draft_entries.expanded THEN $7 ELSE draft_entries.manifest END,
+                        built=draft_entries.built AND NOT draft_entries.expanded")
                         .bind(root.as_str()).bind(draft.as_str()).bind(entry_id.as_str()).bind(parent_id.as_str()).bind(name.as_str()).bind(kind).bind(manifest).bind(origin).execute(&mut *tx).await?;
                 }
             }
@@ -415,7 +445,8 @@ impl TransferEngine {
             ErrorCode::InvalidRequest,
         )?;
         let work = sqlx::query(
-            "SELECT * FROM tree_work WHERE root_id=$1 AND draft_id=$2 ORDER BY sequence LIMIT 1",
+            // Validation waits for any expansion it queued.
+            "SELECT * FROM tree_work WHERE root_id=$1 AND draft_id=$2 ORDER BY kind='validate',sequence LIMIT 1",
         )
         .bind(root.as_str())
         .bind(draft.as_str())
@@ -424,7 +455,21 @@ impl TransferEngine {
         if let Some(work) = work {
             let sequence: i64 = work.get("sequence");
             match work.get::<String, _>("kind").as_str() {
+                "clear_index" => {
+                    if !crate::tree_index::clear(&mut tx, root.as_str(), draft.as_str()).await? {
+                        tx.commit().await?;
+                        return self.tree_draft_status(actor, root, draft).await;
+                    }
+                }
                 "directory" => {
+                    // Expands the directory and, through its pages, everything
+                    // below it: the initial walk of an eager draft, or a
+                    // subtree validation must see entry by entry.
+                    let entry: String = work.get("entry_id");
+                    let n = sqlx::query("UPDATE draft_entries SET expanded=true,built=false WHERE root_id=$1 AND draft_id=$2 AND id=$3 AND NOT expanded")
+                        .bind(root.as_str()).bind(draft.as_str()).bind(&entry).execute(&mut *tx).await?.rows_affected();
+                    // Rows of a draft from before migration 29 start expanded.
+                    let fresh = n == 1 || !row.get::<bool, _>("lazy");
                     let manifest: DirectoryManifest = metadata(
                         &mut tx,
                         root.as_str(),
@@ -433,9 +478,9 @@ impl TransferEngine {
                     )
                     .await?;
                     manifest.validate()?;
-                    if let Some(tree) = manifest.tree {
+                    if let (true, Some(tree)) = (fresh, manifest.tree) {
                         sqlx::query("INSERT INTO tree_work(root_id,draft_id,kind,entry_id,manifest) VALUES($1,$2,'page',$3,$4)")
-                            .bind(root.as_str()).bind(draft.as_str()).bind(work.get::<String,_>("entry_id")).bind(tree.as_str()).execute(&mut *tx).await?;
+                            .bind(root.as_str()).bind(draft.as_str()).bind(&entry).bind(tree.as_str()).execute(&mut *tx).await?;
                     }
                 }
                 "page" => {
@@ -458,23 +503,19 @@ impl TransferEngine {
                         DirectoryPage::DirectoryEntries { entries, .. } => {
                             let request: CreateTreeDraftRequest =
                                 serde_json::from_value(row.get("request"))?;
-                            for entry in &entries {
-                                let directory = entry.kind == EntryKind::Directory;
-                                sqlx::query("INSERT INTO draft_entries(root_id,draft_id,id,parent_id,name,kind,manifest,origin,removed) VALUES($1,$2,$3,$4,$5,$6,$7,'base',$8)")
-                                    .bind(root.as_str()).bind(draft.as_str()).bind(entry.id.as_str()).bind(&parent).bind(entry.name.as_str()).bind(if directory {"directory"}else{"file"}).bind(entry.manifest.as_str())
-                                    .bind(request.base.mode == DraftMode::CompleteReplacement).execute(&mut *tx).await?;
-                                if directory {
-                                    sqlx::query("INSERT INTO tree_work(root_id,draft_id,kind,entry_id,manifest) VALUES($1,$2,'directory',$3,$4)")
-                                    .bind(root.as_str()).bind(draft.as_str()).bind(entry.id.as_str()).bind(entry.manifest.as_str()).execute(&mut *tx).await?;
-                                }
-                            }
-                            sqlx::query(
-                                "UPDATE tree_drafts SET processed=processed+$2 WHERE id=$1",
+                            let directories = import_entries(
+                                &mut tx,
+                                root.as_str(),
+                                draft.as_str(),
+                                &parent,
+                                request.base.mode == DraftMode::CompleteReplacement,
+                                &entries,
                             )
-                            .bind(draft.as_str())
-                            .bind(entries.len() as i64)
-                            .execute(&mut *tx)
                             .await?;
+                            for (entry, manifest) in directories {
+                                sqlx::query("INSERT INTO tree_work(root_id,draft_id,kind,entry_id,manifest) VALUES($1,$2,'directory',$3,$4)")
+                                    .bind(root.as_str()).bind(draft.as_str()).bind(&entry).bind(&manifest).execute(&mut *tx).await?;
+                            }
                         }
                     }
                 }
@@ -483,25 +524,70 @@ impl TransferEngine {
                     let after = position["after"]
                         .as_str()
                         .ok_or(Error(ErrorCode::InternalError))?;
+                    let mut restart = position["restart"].as_bool().unwrap_or(false);
                     let entries:Vec<String>=sqlx::query_scalar("SELECT id FROM draft_entries WHERE root_id=$1 AND draft_id=$2 AND id>$3 AND NOT removed ORDER BY id LIMIT 64")
                         .bind(root.as_str()).bind(draft.as_str()).bind(after).fetch_all(&mut *tx).await?;
                     let boundary_length:i64=sqlx::query_scalar("WITH RECURSIVE a AS (SELECT id,parent_id,name FROM entries WHERE id=$1 UNION ALL SELECT e.id,e.parent_id,e.name FROM entries e JOIN a ON e.id=a.parent_id) SELECT COALESCE(sum(char_length(name)+1) FILTER(WHERE parent_id IS NOT NULL),0)::bigint FROM a")
                         .bind(row.get::<String,_>("directory_id")).fetch_one(&mut *tx).await?;
+                    let boundary_length = boundary_length as usize;
+                    // Without a complete index nothing bounds what an
+                    // unexpanded directory holds, so it is expanded.
+                    let bound = crate::tree_index::bound(&mut tx, draft.as_str())
+                        .await?
+                        .unwrap_or(MAX_PATH);
                     for entry in &entries {
-                        validate_entry(
+                        let checked = validate_entry(
                             &mut tx,
                             root.as_str(),
                             draft.as_str(),
                             entry,
                             &row.get::<String, _>("directory_id"),
-                            boundary_length as usize,
+                            boundary_length,
                         )
                         .await?;
+                        let reach = match checked {
+                            Checked::Removed => continue,
+                            Checked::Unexpanded(directory) => {
+                                expand_below(&mut tx, root.as_str(), draft.as_str(), &directory)
+                                    .await?;
+                                restart = true;
+                                continue;
+                            }
+                            Checked::Live {
+                                length,
+                                unexpanded: None,
+                            } => length - boundary_length,
+                            Checked::Live {
+                                length,
+                                unexpanded: Some(base),
+                            } => {
+                                // The base held every path below this directory
+                                // within `bound`; the directory's own path
+                                // changed from `base` to `length`.
+                                let reach = (length - boundary_length + bound).saturating_sub(base);
+                                if boundary_length + reach > MAX_PATH {
+                                    expand_below(&mut tx, root.as_str(), draft.as_str(), entry)
+                                        .await?;
+                                    restart = true;
+                                    continue;
+                                }
+                                reach
+                            }
+                        };
+                        sqlx::query("UPDATE draft_entries SET reach=$4 WHERE root_id=$1 AND draft_id=$2 AND id=$3")
+                            .bind(root.as_str()).bind(draft.as_str()).bind(entry).bind(reach as i32).execute(&mut *tx).await?;
                     }
-                    if let Some(last) = entries.last() {
+                    let next = match entries.last() {
+                        Some(last) => Some(serde_json::json!({"after":last,"restart":restart})),
+                        // Rows that expansion added before the cursor get
+                        // their own pass.
+                        None if restart => Some(serde_json::json!({"after":"","restart":false})),
+                        None => None,
+                    };
+                    if let Some(next) = next {
                         sqlx::query("UPDATE tree_work SET position=$2 WHERE sequence=$1")
                             .bind(sequence)
-                            .bind(serde_json::json!({"after":last}))
+                            .bind(next)
                             .execute(&mut *tx)
                             .await?;
                         tx.commit().await?;
@@ -519,8 +605,11 @@ impl TransferEngine {
         } else if row.get::<String, _>("phase") == "building" {
             crate::tree_build::build_step(&mut tx, actor, &row).await?;
         }
-        sqlx::query("UPDATE tree_drafts SET phase='editing' WHERE id=$1 AND phase='initializing' AND NOT EXISTS(SELECT 1 FROM tree_work WHERE draft_id=$1)")
-            .bind(draft.as_str()).execute(&mut *tx).await?;
+        let initialized = sqlx::query("UPDATE tree_drafts SET phase='editing' WHERE id=$1 AND phase='initializing' AND NOT EXISTS(SELECT 1 FROM tree_work WHERE draft_id=$1)")
+            .bind(draft.as_str()).execute(&mut *tx).await?.rows_affected();
+        if initialized == 1 {
+            crate::tree_index::complete(&mut tx, draft.as_str()).await?;
+        }
         tx.commit().await?;
         self.tree_draft_status(actor, root, draft).await
     }
@@ -562,6 +651,35 @@ impl TransferEngine {
     }
 }
 
+/// Longest path, in characters, below a root's mount.
+const MAX_PATH: usize = 4096;
+
+enum Checked {
+    /// Below a removed directory: now marked removed too.
+    Removed,
+    /// Below a base directory whose children the draft never loaded. Only a
+    /// draft whose index missed an entry gets here.
+    Unexpanded(String),
+    /// In the resulting tree with this path length, counting the boundary's.
+    /// `unexpanded` is the base length of an unexpanded base directory.
+    Live {
+        length: usize,
+        unexpanded: Option<usize>,
+    },
+}
+
+/// Queues a full expansion of `directory`'s subtree, before validation goes on.
+async fn expand_below(
+    db: &mut PgConnection,
+    root: &str,
+    draft: &str,
+    directory: &str,
+) -> Result<()> {
+    sqlx::query("INSERT INTO tree_work(root_id,draft_id,kind,entry_id,manifest) SELECT root_id,draft_id,'directory',id,manifest FROM draft_entries e WHERE root_id=$1 AND draft_id=$2 AND id=$3 AND NOT expanded AND NOT EXISTS(SELECT 1 FROM tree_work w WHERE w.root_id=$1 AND w.draft_id=$2 AND w.kind='directory' AND w.entry_id=$3)")
+        .bind(root).bind(draft).bind(directory).execute(db).await?;
+    Ok(())
+}
+
 async fn validate_entry(
     db: &mut PgConnection,
     root: &str,
@@ -569,13 +687,14 @@ async fn validate_entry(
     entry: &str,
     boundary: &str,
     boundary_length: usize,
-) -> Result<()> {
+) -> Result<Checked> {
     let mut current = entry.to_owned();
     let mut seen = std::collections::BTreeSet::new();
     let mut length = boundary_length;
+    let mut unexpanded = None;
     loop {
         require(seen.insert(current.clone()), ErrorCode::InvalidManifest)?;
-        let row=sqlx::query("SELECT parent_id,name,kind,removed FROM draft_entries WHERE root_id=$1 AND draft_id=$2 AND id=$3")
+        let row=sqlx::query("SELECT parent_id,name,kind,removed,expanded,base_length FROM draft_entries WHERE root_id=$1 AND draft_id=$2 AND id=$3")
             .bind(root).bind(draft).bind(&current).fetch_optional(&mut *db).await?.ok_or(Error(ErrorCode::InvalidManifest))?;
         if current != entry {
             require(
@@ -592,15 +711,25 @@ async fn validate_entry(
             .bind(entry)
             .execute(&mut *db)
             .await?;
-            return Ok(());
+            return Ok(Checked::Removed);
+        }
+        if !row.get::<bool, _>("expanded") {
+            if current != entry {
+                return Ok(Checked::Unexpanded(current));
+            }
+            unexpanded = Some(
+                row.get::<Option<i32>, _>("base_length")
+                    .ok_or(Error(ErrorCode::InternalError))? as usize,
+            );
         }
         let parent: Option<String> = row.get("parent_id");
         if let Some(parent) = parent {
             length += row.get::<String, _>("name").chars().count() + 1;
-            require(length <= 4096, ErrorCode::InvalidPath)?;
+            require(length <= MAX_PATH, ErrorCode::InvalidPath)?;
             current = parent;
         } else {
-            return require(current == boundary, ErrorCode::InvalidManifest);
+            require(current == boundary, ErrorCode::InvalidManifest)?;
+            return Ok(Checked::Live { length, unexpanded });
         }
     }
 }
