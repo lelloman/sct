@@ -215,6 +215,13 @@ impl Catalog {
                 include_str!("../migrations/0027_wake_schedule.sql").into(),
                 false,
             ),
+            sqlx::migrate::Migration::new(
+                28,
+                "proven_subtrees".into(),
+                sqlx::migrate::MigrationType::Simple,
+                include_str!("../migrations/0028_proven_subtrees.sql").into(),
+                false,
+            ),
         ];
         let migrator = sqlx::migrate::Migrator {
             migrations: migrations.into(),

@@ -9,6 +9,30 @@ use sct_protocol::*;
 use sqlx::{PgConnection, Row};
 use std::collections::BTreeMap;
 
+/// A proof older than this counts as absent, so an ordinary upload re-verifies
+/// every subtree at least this often. See docs/proven-subtrees.md.
+pub(crate) const PROVEN_MAX_AGE_DAYS: i32 = 30;
+
+/// Clear the proof of each object and of every ancestor in the root. An
+/// unproven object never has a proven ancestor, so the walk only climbs
+/// through proven parents and stops at the first unproven one. Callers hold
+/// the root lock.
+pub(crate) async fn invalidate_proofs(
+    db: &mut PgConnection,
+    root: &str,
+    digests: &[String],
+) -> Result<()> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("WITH RECURSIVE up(digest) AS (SELECT DISTINCT d FROM unnest($2::text[]) d UNION SELECT e.parent FROM up JOIN content_edges e ON e.root_id=$1 AND e.child=up.digest JOIN content_objects p ON p.root_id=$1 AND p.digest=e.parent AND p.proven_at IS NOT NULL) UPDATE content_objects SET proven_at=NULL WHERE root_id=$1 AND digest IN (SELECT digest FROM up) AND proven_at IS NOT NULL")
+        .bind(root)
+        .bind(digests)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Root-row serialization also orders pin acquisition against retirement.
 pub(crate) async fn lock_content_root(db: &mut PgConnection, root: &str) -> Result<()> {
     sqlx::query("SELECT id FROM roots WHERE id=$1 FOR UPDATE")

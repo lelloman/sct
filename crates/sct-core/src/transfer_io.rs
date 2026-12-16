@@ -1,7 +1,7 @@
 //! Fenced durable physical-copy transitions. HTTP/session policy lives above this
 //! layer; all I/O is outside SQL transactions and bounded by an object at a time.
 use crate::{
-    content_catalog::lock_content_root,
+    content_catalog::{invalidate_proofs, lock_content_root},
     error::{Error, Result, id, require},
     lease::Writer,
     operations::{OperationFence, check_fence},
@@ -332,7 +332,12 @@ pub(crate) async fn mark_copy_deleting(
         !barrier && !crate::checkpoint::protected(db, generation).await?,
         ErrorCode::RootBusy,
     )?;
-    let r=sqlx::query("WITH previous AS (SELECT generation,allocation_id,bytes,pending_charge FROM object_copies WHERE generation=$1 AND root_id=$2 AND state IN ('writing','available') FOR UPDATE), changed AS (UPDATE object_copies c SET state='deleting',operation_id=$3,pending_charge=true FROM previous p WHERE c.generation=p.generation RETURNING p.allocation_id,p.bytes,p.pending_charge) SELECT * FROM changed").bind(generation).bind(&fence.root).bind(&fence.id).fetch_optional(&mut *db).await?;
+    let r=sqlx::query("WITH previous AS (SELECT generation,digest,allocation_id,bytes,pending_charge FROM object_copies WHERE generation=$1 AND root_id=$2 AND state IN ('writing','available') FOR UPDATE), changed AS (UPDATE object_copies c SET state='deleting',operation_id=$3,pending_charge=true FROM previous p WHERE c.generation=p.generation RETURNING p.digest,p.allocation_id,p.bytes,p.pending_charge) SELECT * FROM changed").bind(generation).bind(&fence.root).bind(&fence.id).fetch_optional(&mut *db).await?;
+    // Every path that takes a copy out of service comes through here: the
+    // object, and so every subtree that holds it, is no longer proven.
+    if let Some(r) = &r {
+        invalidate_proofs(db, &fence.root, &[r.get::<String, _>("digest")]).await?;
+    }
     if let Some(r) = r
         && !r.get::<bool, _>("pending_charge")
     {

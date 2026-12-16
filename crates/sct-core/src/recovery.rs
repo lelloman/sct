@@ -118,7 +118,7 @@ async fn inspect_package(package: &Path) -> Result<CheckpointDescriptor> {
     )?;
     require(
         header.format == 1
-            && header.schema_version == 27
+            && header.schema_version == 28
             && header.checkpoint_id == descriptor.checkpoint_id
             && header.generation_watermark == descriptor.generation_watermark,
         ErrorCode::IntegrityFailure,
@@ -269,7 +269,7 @@ impl crate::catalog::Catalog {
         let descriptor = verify_checkpoint_package(package, payloads).await?;
         let header = header(package).await?;
         require(
-            header.format == 1 && header.schema_version == 27,
+            header.format == 1 && header.schema_version == 28,
             ErrorCode::UnsupportedOperation,
         )?;
         let payloads = tokio::fs::canonicalize(payloads).await.map_err(io)?;
@@ -569,6 +569,11 @@ async fn reset_runtime(tx: &mut sqlx::PgConnection) -> Result<()> {
     sqlx::query("UPDATE transfer_sessions SET state='expired',expires_at=clock_timestamp() WHERE state IN ('open','ready')").execute(&mut *tx).await?;
     sqlx::query("UPDATE tree_drafts SET state='expired',phase='terminal',expires_at=clock_timestamp() WHERE state IN ('open','ready')").execute(&mut *tx).await?;
     sqlx::query("UPDATE object_copies SET state='deleted',uncertain=false,pending_charge=false WHERE NOT EXISTS(SELECT 1 FROM sct_recovery_inventory i WHERE i.generation=object_copies.generation)").execute(&mut *tx).await?;
+    // Proofs describe copies the failed instance saw. Recovery re-derives the
+    // copy set from the inventory, so every subtree is checked again in full.
+    sqlx::query("UPDATE content_objects SET proven_at=NULL WHERE proven_at IS NOT NULL")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE allocations a SET reserved=0,occupied=(SELECT COALESCE(sum(c.bytes),0) FROM object_copies c WHERE c.allocation_id=a.id AND c.state<>'deleted'),pending_cleanup=(SELECT COALESCE(sum(c.bytes),0) FROM object_copies c WHERE c.allocation_id=a.id AND c.state<>'deleted' AND c.pending_charge)").execute(&mut *tx).await?;
     sqlx::query("UPDATE operations SET state='recovering',epoch=epoch+1,server_epoch=0,worker_expires_at=NULL,uncertain_io=false WHERE state IN ('active','recovering','cleaning_up')").execute(&mut *tx).await?;
     sqlx::query("UPDATE maintenance_jobs SET state='blocked',failure='unauthorized',worker_expires_at=NULL,next_attempt_at=NULL,revision=$1 WHERE state IN ('queued','running','retry_wait')").bind(crate::error::id()).execute(&mut *tx).await?;

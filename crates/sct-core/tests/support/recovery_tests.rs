@@ -239,6 +239,13 @@ async fn independent_recovery_restores_files_and_trees_without_production_or_idp
             .await
             .is_err()
     );
+    // Committed versions were proven at capture; recovery re-derives copies
+    // from the inventory, so the recovered catalog keeps no proof.
+    let proven = "SELECT count(*) FROM content_objects WHERE proven_at IS NOT NULL";
+    let captured: i64 = sqlx::query_scalar(proven).fetch_one(&db).await.unwrap();
+    assert!(captured > 0);
+    let recovered: i64 = sqlx::query_scalar(proven).fetch_one(&target).await.unwrap();
+    assert_eq!(recovered, 0);
     let writer = catalog.acquire_writer().await.unwrap();
     let credential = writer.recover_administrator().await.unwrap();
     let actor = writer

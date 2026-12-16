@@ -398,6 +398,16 @@ impl Writer {
             .iter()
             .map(|b| b.as_str())
             .collect();
+        // A proof covers copies on the root's backends at the time; a placement
+        // change (only possible before the first commit) voids them all.
+        if members(&existing) != members(&request.placement) {
+            sqlx::query(
+                "UPDATE content_objects SET proven_at=NULL WHERE root_id=$1 AND proven_at IS NOT NULL",
+            )
+            .bind(root.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("DELETE FROM root_backends WHERE root_id=$1 AND NOT backend_id=ANY($2)")
             .bind(root.as_str())
             .bind(&target_members)

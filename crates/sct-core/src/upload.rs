@@ -1,6 +1,6 @@
 use crate::{
     auth::{Actor, authorize},
-    content_catalog::{edge, lock_content_root, object},
+    content_catalog::{PROVEN_MAX_AGE_DAYS, edge, lock_content_root, object},
     error::{Error, Result, id, require},
     operations::{OperationFence, check_fence},
     policy::effective,
@@ -307,10 +307,22 @@ impl TransferEngine {
         // Expand a bounded set of plan objects per statement. Objects are
         // immutable, so an object's children are added once; a child already in
         // the plan keeps its state, and the batch is marked expanded below.
+        // A proven object (docs/proven-subtrees.md) joins the plan as reused:
+        // its parent's edge to it is still validated, but its own children are
+        // neither added nor validated again.
         for _ in 0..PLAN_ROUNDS {
-            let rows=sqlx::query("SELECT p.digest,(o.kind<>'chunk' AND o.body IS NULL) bodiless FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.session_id=$1 AND p.root_id=$2 AND NOT p.expanded ORDER BY p.digest LIMIT $3").bind(&s.id).bind(&s.root).bind(PLAN_BATCH).fetch_all(&mut *tx).await?;
+            let rows=sqlx::query("SELECT p.digest,(o.kind<>'chunk' AND o.body IS NULL) bodiless,COALESCE(o.proven_at>clock_timestamp()-make_interval(days=>$4),false) proven FROM session_objects p JOIN content_objects o USING(root_id,digest) WHERE p.session_id=$1 AND p.root_id=$2 AND NOT p.expanded ORDER BY p.digest LIMIT $3").bind(&s.id).bind(&s.root).bind(PLAN_BATCH).bind(PROVEN_MAX_AGE_DAYS).fetch_all(&mut *tx).await?;
             if rows.is_empty() {
                 break;
+            }
+            let (proven, rows): (Vec<_>, Vec<_>) =
+                rows.into_iter().partition(|r| r.get::<bool, _>("proven"));
+            if !proven.is_empty() {
+                let reused: Vec<String> = proven.iter().map(|r| r.get("digest")).collect();
+                sqlx::query("UPDATE session_objects SET expanded=true,proven=true WHERE root_id=$1 AND session_id=$2 AND digest=ANY($3)").bind(&s.root).bind(&s.id).bind(&reused).execute(&mut *tx).await?;
+            }
+            if rows.is_empty() {
+                continue;
             }
             require(
                 !rows.iter().any(|r| r.get::<bool, _>("bodiless")),

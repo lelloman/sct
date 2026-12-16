@@ -36,6 +36,8 @@ mod observability_tests;
 mod plan_expansion_tests;
 #[path = "support/policy_preview_tests.rs"]
 mod policy_preview_tests;
+#[path = "support/proven_subtree_tests.rs"]
+mod proven_subtree_tests;
 #[path = "support/recovery_tests.rs"]
 mod recovery_tests;
 #[path = "support/retention_floor_tests.rs"]
