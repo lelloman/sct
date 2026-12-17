@@ -15,9 +15,17 @@ pub struct Writer {
 impl Catalog {
     pub async fn acquire_writer(&self) -> Result<Writer> {
         let owner = id();
+        let mut takeover = self.pool.begin().await?;
+        // FOR UPDATE conflicts with the KEY SHARE lock every fenced
+        // transaction holds, so an expired lease is not taken over while one
+        // of the previous owner's transactions is still committing.
+        sqlx::query("SELECT 1 FROM server_lease FOR UPDATE")
+            .execute(&mut *takeover)
+            .await?;
         let epoch: Option<i64> = sqlx::query_scalar(
             "INSERT INTO server_lease(singleton,owner,epoch,expires_at) VALUES(true,$1,1,clock_timestamp()+interval '30 seconds') ON CONFLICT(singleton) DO UPDATE SET owner=$1,epoch=server_lease.epoch+1,expires_at=clock_timestamp()+interval '30 seconds' WHERE server_lease.expires_at <= clock_timestamp() RETURNING epoch"
-        ).bind(&owner).fetch_optional(&self.pool).await?;
+        ).bind(&owner).fetch_optional(&mut *takeover).await?;
+        takeover.commit().await?;
         let writer = Writer {
             catalog: self.clone(),
             owner,
@@ -56,12 +64,23 @@ impl Writer {
     }
     /// Checkpoint control, authentication and lease renewal only; callers must
     /// not mutate ordinary catalog content.
+    ///
+    /// The lease row is held with KEY SHARE, not SHARE: renewal only updates
+    /// `expires_at`, a non-key column, so it never waits for a long
+    /// transaction (a SHARE lock made renewal queue behind any transaction and
+    /// lose the lease once one ran for about 30 seconds). Takeover locks the
+    /// row FOR UPDATE, which still waits for every holder.
     pub(crate) async fn control_transaction(&self) -> Result<Transaction<'_, Postgres>> {
         let mut tx = self.catalog.pool.begin().await?;
-        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM server_lease WHERE owner=$1 AND epoch=$2 AND expires_at>clock_timestamp() FOR SHARE)")
+        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM server_lease WHERE owner=$1 AND epoch=$2 AND expires_at>clock_timestamp() FOR KEY SHARE)")
           .bind(&self.owner).bind(self.epoch).fetch_one(&mut *tx).await?;
         require(valid, ErrorCode::DestinationUnavailable)?;
         Ok(tx)
+    }
+    /// A fenced transaction, for tests that need one held open.
+    #[doc(hidden)]
+    pub async fn held_transaction(&self) -> Result<Transaction<'_, Postgres>> {
+        self.transaction().await
     }
     pub async fn renew(&self) -> Result<()> {
         let count = sqlx::query("UPDATE server_lease SET expires_at=clock_timestamp()+interval '30 seconds' WHERE owner=$1 AND epoch=$2 AND expires_at>clock_timestamp()")
