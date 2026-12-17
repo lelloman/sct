@@ -130,10 +130,12 @@ impl FileManifest {
     }
 }
 /// Lexicographic ASCII field ordering, UTF-8, compact JSON, integer numbers only.
-/// These types contain no arbitrary maps/floats. serde_json's ordered Value map
-/// pins field ordering independently of declaration order.
+/// These types contain no arbitrary maps/floats. Sorting the Value pins field
+/// ordering independently of declaration order, also when another crate in the
+/// build turns on serde_json's `preserve_order`.
 pub fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, ValidationError> {
-    let value = serde_json::to_value(value).map_err(|_| ValidationError("invalid manifest"))?;
+    let mut value = serde_json::to_value(value).map_err(|_| ValidationError("invalid manifest"))?;
+    value.sort_all_objects();
     let bytes = serde_json::to_vec(&value).map_err(|_| ValidationError("invalid manifest"))?;
     valid(bytes.len() <= MANIFEST_BYTES)?;
     Ok(bytes)
