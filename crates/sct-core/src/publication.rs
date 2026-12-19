@@ -61,7 +61,7 @@ impl TransferEngine {
         )?;
         check_fence(&mut tx, &s.fence, self.writer.epoch).await?;
         let policy = s.check_target(&mut tx, actor).await?.policy;
-        let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.session_id=$1 AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available'))").bind(&s.id).fetch_one(&mut *tx).await?;
+        let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_objects p JOIN root_backends rb ON rb.root_id=p.root_id WHERE p.root_id=$2 AND p.session_id=$1 AND NOT EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state='available'))").bind(&s.id).bind(&s.root).fetch_one(&mut *tx).await?;
         require(!missing, ErrorCode::IntegrityFailure)?;
         prove_plan(&mut tx, &s.root, &s.id).await?;
         let sql = format!(

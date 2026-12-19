@@ -17,7 +17,9 @@ On failure or deadline expiry the application exits nonzero explicitly, rather
 than waiting indefinitely for runtime teardown. The helper does not forcibly
 terminate blocking jobs or supervise future storage workers.
 
-Transfer heartbeats run alongside writer-lease renewal. The existing transfer
+Transfer heartbeats run in their own service beside writer-lease renewal: a
+heartbeat waits for any transaction holding an operation row, and renewal must
+not wait with it. The existing transfer
 recovery task is aborted and joined during cleanup before writer release and
 catalog closure; its retry policy remains unchanged. New transfer, tree and
 policy routes use the shared Axum re-export.

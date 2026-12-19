@@ -237,3 +237,71 @@ async fn transfer_job_survives_server_process_crash() {
     drop(restarted);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Sealing a large upload held its operation row for about 30 seconds. The
+/// worker heartbeat waits for that row, and when it ran in the lease renewal's
+/// loop the writer lease expired meanwhile and the server shut itself down.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn server_keeps_its_lease_while_an_operation_row_is_locked() {
+    let (_catalog, pool) = support::database().await;
+    let schema: String = sqlx::query_scalar("SHOW search_path")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let base = std::env::var("SCT_TEST_DATABASE_URL").unwrap();
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{separator}options=-csearch_path%3D{schema}");
+    let dir = std::env::temp_dir().join(format!("sct-lease-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><title>Lease test</title>",
+    )
+    .unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let origin = format!("http://{address}");
+    let config = dir.join("config.toml");
+    std::fs::write(&config,format!("bind='{address}'\npublic_url='{origin}'\nweb_dir={:?}\ndatabase_url_env='SCT_PROCESS_DATABASE_URL'\ndevelopment=true\n",dir.to_str().unwrap())).unwrap();
+    let mut server = Process(
+        Command::new(env!("CARGO_BIN_EXE_sct-server"))
+            .env("SCT_CONFIG", &config)
+            .env("SCT_PROCESS_DATABASE_URL", &url)
+            .env_remove("SCT_BIND")
+            .env_remove("SCT_WEB_DIR")
+            .env_remove("SCT_PUBLIC_URL")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    ready(&origin, &mut server).await;
+    // An operation the heartbeat renews, locked for longer than the lease.
+    sqlx::raw_sql("INSERT INTO principals(id) VALUES('owner');
+        INSERT INTO roots(id,owner_id,display_name,mount_path,revision,state,placement,quota,default_policy,policy_id,policy_revision) VALUES('root','owner','Root','/root','r','disabled','{}',300,'{}','policy','r');
+        INSERT INTO operations(id,root_id,principal_id,kind,state,server_epoch,worker_expires_at) SELECT 'operation','root','owner','upload','active',epoch,clock_timestamp()+interval '30 seconds' FROM server_lease")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM operations FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    for _ in 0..45 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "server exited while an operation row was locked"
+        );
+    }
+    let lease: bool = sqlx::query_scalar("SELECT expires_at>clock_timestamp() FROM server_lease")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(lease);
+    held.rollback().await.unwrap();
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
