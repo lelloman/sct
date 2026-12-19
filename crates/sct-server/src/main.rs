@@ -185,6 +185,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Keep ownership alive while HTTP drains; stop renewing only after it finishes.
         let lease_stop = Shutdown::new();
         let stop_after_http = lease_stop.clone();
+        let heartbeat_stop = lease_stop.clone();
         lifecycle.service("http", async move {
             let result = simple_server::web::serve(
                 listener,
@@ -206,12 +207,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             eprintln!("{}", serde_json::json!({"event":"writer_lease_lost","code":error.0}));
                             return Err(error);
                         }
-                        if let Err(error) = heartbeat.heartbeat().await {
-                            eprintln!("{}", serde_json::json!({"event":"worker_heartbeat_failed","code":error.0}));
-                            return Err(error);
-                        }
                     }
                 }
+            }
+        })?;
+        // Apart from the lease: a heartbeat waits for any transaction that
+        // holds an operation row, and the lease must not expire meanwhile.
+        lifecycle.service("worker-heartbeat", async move {
+            let beat = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if let Err(error) = heartbeat.heartbeat().await {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event":"worker_heartbeat_failed","code":error.0})
+                        );
+                        return Err(error);
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = heartbeat_stop.requested() => Ok::<_, sct_core::error::Error>(()),
+                result = beat => result,
             }
         })?;
         lifecycle
