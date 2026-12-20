@@ -616,3 +616,143 @@ async fn retention_does_not_hold_the_root_while_a_checkpoint_pins_the_dropped_co
     assert_eq!(occupied, live);
     let _ = tokio::fs::remove_dir_all(directory).await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn an_aborted_upload_does_not_hold_the_root_while_a_checkpoint_pins_its_copies() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/pinned-abort", 4000).await;
+    let memory = Arc::new(MemoryStore::default());
+    let stores = BTreeMap::from([("one".into(), memory as Arc<dyn ObjectStore>)]);
+    let directory = std::env::temp_dir().join(format!("sct-checkpoint-{}", uuid::Uuid::new_v4()));
+    let e = TransferEngine::new(w.clone(), stores, 2, 3600)
+        .unwrap()
+        .with_checkpoint_directory(directory.clone());
+    // Uploaded, never published: its copies are still charged to staging.
+    let aborted = ready_bytes(&e, &w, &a, &r.id, "file", b"unpublished")
+        .await
+        .unwrap();
+    let checkpoint = w
+        .create_checkpoint(
+            &a,
+            &CreateCheckpointRequest {
+                idempotency_key: key(),
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        e.tick().await.unwrap();
+        if w.checkpoint(&a, &checkpoint.id).await.unwrap().state == CheckpointState::Exported {
+            break;
+        }
+    }
+    let exported = w.checkpoint(&a, &checkpoint.id).await.unwrap();
+    assert_eq!(exported.state, CheckpointState::Exported);
+    let pinned_copies: Vec<String> = sqlx::query_scalar("SELECT c.generation FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 AND c.state='available' ORDER BY 1")
+        .bind(checkpoint.id.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(!pinned_copies.is_empty());
+    e.abort_upload(&a, &r.id, &aborted).await.unwrap();
+    for _ in 0..20 {
+        e.tick().await.unwrap();
+    }
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM operations WHERE root_id=$1 AND state IN ('active','recovering','cleaning_up')")
+        .bind(r.id.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(active, 0, "the aborted upload still holds the root");
+    // The pinned copies survive, charged to the root, and staging is empty.
+    let available = |db: PgPool, copies: Vec<String>| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM object_copies WHERE generation=ANY($1) AND state='available'",
+        )
+        .bind(copies)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        available(db.clone(), pinned_copies.clone()).await,
+        pinned_copies.len() as i64
+    );
+    let charges = |db: PgPool, root: String| async move {
+        let staging: (i64, i64, i64) = sqlx::query_as(
+            "SELECT occupied,pending_cleanup,reserved FROM allocations WHERE root_id IS NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(staging, (0, 0, 0));
+        let (occupied, stored): (i64, i64) = sqlx::query_as("SELECT a.occupied,(SELECT COALESCE(sum(c.bytes),0)::bigint FROM object_copies c WHERE c.allocation_id=a.id AND c.state<>'deleted') FROM allocations a WHERE a.root_id=$1")
+            .bind(root)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(occupied, stored);
+    };
+    charges(db.clone(), r.id.as_str().into()).await;
+    // Sending the same content again reuses the stored chunk.
+    let again = ready_bytes_reusing(&e, &w, &a, &r.id, "file", b"unpublished").await;
+    e.commit_upload(&a, &r.id, &again).await.unwrap();
+    for _ in 0..10 {
+        e.tick().await.unwrap();
+    }
+    let copies: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM object_copies WHERE root_id=$1 AND digest=$2 AND state<>'deleted'",
+    )
+    .bind(r.id.as_str())
+    .bind(digest(b"unpublished"))
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(copies, 1);
+    charges(db.clone(), r.id.as_str().into()).await;
+    w.release_checkpoint(
+        &a,
+        &checkpoint.id,
+        &ReleaseCheckpointRequest {
+            expected_revision: exported.revision,
+            acknowledge_release: true,
+        },
+    )
+    .await
+    .unwrap();
+    // Replacing the content, with nothing pinned, reclaims every old copy.
+    let last = ready_bytes(&e, &w, &a, &r.id, "file", b"replacement")
+        .await
+        .unwrap();
+    e.commit_upload(&a, &r.id, &last).await.unwrap();
+    for _ in 0..10 {
+        e.tick().await.unwrap();
+    }
+    assert_eq!(available(db.clone(), pinned_copies).await, 0);
+    charges(db.clone(), r.id.as_str().into()).await;
+    let _ = tokio::fs::remove_dir_all(directory).await;
+}
+
+/// Like `ready_bytes`, but sends no chunk: sealing proves it was already stored.
+async fn ready_bytes_reusing(
+    e: &TransferEngine,
+    w: &Writer,
+    a: &Actor,
+    root: &RootId,
+    name: &str,
+    bytes: &[u8],
+) -> UploadId {
+    let upload = plan_bytes(e, w, a, root, name, bytes).await.unwrap();
+    for _ in 0..20 {
+        if e.admit_upload(a, root, &upload).await.unwrap().admission == AdmissionState::Admitted {
+            break;
+        }
+    }
+    for _ in 0..20 {
+        if e.seal_upload(a, root, &upload).await.unwrap().upload.state == SessionState::Ready {
+            return upload;
+        }
+    }
+    panic!("the stored chunk was not reused");
+}

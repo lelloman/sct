@@ -244,11 +244,13 @@ impl TransferEngine {
         tx.commit().await?;
         Ok(())
     }
-    /// Publication moves the copies a new version no longer references to
-    /// staging, for this operation to delete. A copy an unreleased checkpoint
-    /// pins cannot be deleted yet, and while it sits in staging the operation
-    /// cannot finish: the root would refuse every upload until the checkpoint is
-    /// released. Return such copies to the root's retained allocation instead.
+    /// Staging holds the copies a finished operation has yet to delete: those a
+    /// publication no longer references, which it moved there as pending cleanup,
+    /// and those an aborted or expired upload stored but never published. A copy
+    /// an unreleased checkpoint pins cannot be deleted yet, and while it sits in
+    /// staging the operation cannot finish: the root would refuse every upload
+    /// until the checkpoint is released, and each new checkpoint pins it again.
+    /// Return such copies to the root's retained allocation instead.
     /// There they stay charged, like any pinned copy, and a later sweep reclaims
     /// them once the checkpoint is released. Without room to take them back,
     /// they stay staged and the operation waits for the release.
@@ -264,12 +266,15 @@ impl TransferEngine {
                 .bind(p.get::<String, _>("pool_id"))
                 .fetch_one(&mut *tx)
                 .await?;
-            let bytes:i64=sqlx::query_scalar("WITH moved AS (UPDATE object_copies c SET allocation_id=$3,pending_charge=false WHERE c.operation_id=$1 AND c.allocation_id=$2 AND c.state='available' AND c.pending_charge AND EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') RETURNING c.bytes) SELECT COALESCE(sum(bytes),0)::bigint FROM moved").bind(&fence.id).bind(&staging).bind(&retained).fetch_one(&mut *tx).await?;
+            // Only copies a publication dropped were counted as pending cleanup.
+            let moved=sqlx::query("WITH previous AS (SELECT c.generation,c.pending_charge FROM object_copies c WHERE c.operation_id=$1 AND c.allocation_id=$2 AND c.state='available' AND EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') FOR UPDATE OF c), moved AS (UPDATE object_copies c SET allocation_id=$3,pending_charge=false FROM previous p WHERE c.generation=p.generation RETURNING c.bytes,p.pending_charge) SELECT COALESCE(sum(bytes),0)::bigint bytes,COALESCE(sum(bytes) FILTER (WHERE pending_charge),0)::bigint pending FROM moved").bind(&fence.id).bind(&staging).bind(&retained).fetch_one(&mut *tx).await?;
+            let bytes: i64 = moved.get("bytes");
+            let pending: i64 = moved.get("pending");
             if bytes == 0 {
                 continue;
             }
             let back=sqlx::query("UPDATE allocations SET occupied=occupied+$2 WHERE id=$1 AND occupied+$2+reserved<=capacity").bind(&retained).bind(bytes).execute(&mut *tx).await?.rows_affected();
-            let out=sqlx::query("UPDATE allocations SET occupied=occupied-$2,pending_cleanup=pending_cleanup-$2 WHERE id=$1 AND occupied>=$2 AND pending_cleanup>=$2").bind(&staging).bind(bytes).execute(&mut *tx).await?.rows_affected();
+            let out=sqlx::query("UPDATE allocations SET occupied=occupied-$2,pending_cleanup=pending_cleanup-$3 WHERE id=$1 AND occupied>=$2 AND pending_cleanup>=$3").bind(&staging).bind(bytes).bind(pending).execute(&mut *tx).await?.rows_affected();
             if back != 1 || out != 1 {
                 // Dropping the transaction rolls every pool back.
                 return Ok(());

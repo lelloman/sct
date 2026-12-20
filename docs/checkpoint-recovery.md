@@ -4,7 +4,9 @@ A checkpoint initially contains a catalog and a generation inventory. It is
 `catalog_only`: losing the original payload destinations still loses those bytes.
 Keep its pins until an independent copy has been verified. Purge and retention
 still retire pinned versions on schedule; their content stays stored and charged
-until every checkpoint that pins it is released, then a later sweep reclaims it. Pin release is an
+until every checkpoint that pins it is released, then a later sweep reclaims it.
+The same holds for content an aborted or expired upload had already sent: it moves
+to the root's retained charge, and the root accepts the next upload. Pin release is an
 explicit administrator operation and cannot be undone.
 
 ## Export
