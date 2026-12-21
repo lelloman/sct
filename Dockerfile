@@ -8,14 +8,14 @@
 # binary with cargo-zigbuild, so no stage runs under emulation. The runtime stage
 # only copies files, so it needs no RUN on the target architecture either.
 
-FROM --platform=$BUILDPLATFORM node:24.13-alpine AS web
+FROM --platform=$BUILDPLATFORM node:24.23-alpine AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM rust:1.96-alpine AS server
+FROM --platform=$BUILDPLATFORM rust:1.99-alpine AS server
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=4
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
@@ -32,7 +32,7 @@ RUN case "$TARGETARCH" in \
     cargo zigbuild --locked --release -p sct-server --target "$target" && \
     install -D -m 0755 "target/$target/release/sct-server" /out/sct-server
 
-FROM alpine:3.22
+FROM alpine:3.24
 COPY --from=server /out/sct-server /usr/local/bin/sct-server
 COPY --from=web /src/web/dist /app/web
 # Numeric IDs: no passwd entry is needed, and the runtime stage stays RUN-free.
