@@ -248,3 +248,64 @@ async fn admission_that_skipped_collection_rechecks_before_reserving() {
         ErrorCode::QuotaExhausted
     );
 }
+
+/// Makes setting the operation's phase take `seconds`, inside the transaction
+/// that holds its row: stands in for accounting a large root.
+async fn slow_phase(pool: &PgPool, phase: &str, seconds: u32) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION slow_phase() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NEW; END $$;
+         CREATE TRIGGER slow_phase BEFORE UPDATE OF phase ON operations FOR EACH ROW WHEN (NEW.phase='{phase}') EXECUTE FUNCTION slow_phase()"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Accounting a large root holds the operation row for about as long as the
+/// worker lease lasts, and the heartbeat waits for that row. The lease then ran
+/// out inside admission, whose next step refused its own operation.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn admission_outlasting_the_worker_lease_keeps_its_operation() {
+    let (writer, actor, pool) = setup().await;
+    let root = root(&writer, &actor, "/slow", 4000).await;
+    let engine = engine(&writer);
+    let upload = plan_bytes(&engine, &writer, &actor, &root.id, "file", b"1111")
+        .await
+        .unwrap();
+    slow_phase(&pool, "reserving", 4).await;
+    // The last heartbeat before admission took the row was a while ago.
+    sqlx::query("UPDATE operations SET worker_expires_at=clock_timestamp()+interval '2 seconds' WHERE id=(SELECT operation_id FROM transfer_sessions WHERE id=$1)")
+        .bind(upload.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status = engine
+        .admit_upload(&actor, &root.id, &upload)
+        .await
+        .unwrap();
+    assert_eq!(status.admission, AdmissionState::Admitted);
+}
+
+/// Reserving accounts the root once more, so it too returns with a fresh lease.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn reserving_outlasting_the_worker_lease_keeps_its_operation() {
+    let (writer, actor, pool) = setup().await;
+    let root = root(&writer, &actor, "/slow", 4000).await;
+    let engine = engine(&writer);
+    let upload = plan_bytes(&engine, &writer, &actor, &root.id, "file", b"1111")
+        .await
+        .unwrap();
+    slow_phase(&pool, "staging", 5).await;
+    engine
+        .admit_upload(&actor, &root.id, &upload)
+        .await
+        .unwrap();
+    let left: f64 = sqlx::query_scalar("SELECT extract(epoch FROM worker_expires_at-clock_timestamp())::float8 FROM operations WHERE id=(SELECT operation_id FROM transfer_sessions WHERE id=$1)")
+        .bind(upload.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(left > 27.0, "lease left after reserving: {left}s");
+}

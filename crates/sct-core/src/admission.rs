@@ -2,7 +2,7 @@ use crate::{
     auth::{Actor, authorize},
     content_catalog::lock_content_root,
     error::{Error, Result, require},
-    operations::check_fence,
+    operations::{check_fence, renew_fenced},
     policy::{AGE, age, effective, protected},
     roots::json,
     transfer_io::TransferEngine,
@@ -268,6 +268,7 @@ impl TransferEngine {
                 }
             }
             if fit.is_err() {
+                renew_fenced(&mut tx, &s.fence).await?;
                 tx.commit().await?;
                 return self.upload_status(actor, root, upload).await;
             }
@@ -277,6 +278,8 @@ impl TransferEngine {
             .bind(if collect { "reclaiming" } else { "reserving" })
             .execute(&mut *tx)
             .await?;
+        // Accounting a large root can outlast the worker lease.
+        renew_fenced(&mut tx, &s.fence).await?;
         tx.commit().await?;
         self.finish_reclamation(actor, root, upload, &s, collect)
             .await
@@ -359,6 +362,7 @@ impl TransferEngine {
                 .bind(&s.fence.id)
                 .execute(&mut *tx)
                 .await?;
+            renew_fenced(&mut tx, &s.fence).await?;
             tx.commit().await?;
             return self.upload_status(actor, root, upload).await;
         }
@@ -384,6 +388,7 @@ impl TransferEngine {
             .bind(&s.fence.id)
             .execute(&mut *tx)
             .await?;
+        renew_fenced(&mut tx, &s.fence).await?;
         tx.commit().await?;
         self.upload_status(actor, root, upload).await
     }

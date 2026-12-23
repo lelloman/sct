@@ -19,7 +19,9 @@ terminate blocking jobs or supervise future storage workers.
 
 Transfer heartbeats run in their own service beside writer-lease renewal: a
 heartbeat waits for any transaction holding an operation row, and renewal must
-not wait with it. The existing transfer
+not wait with it. A heartbeat does not revive a lapsed lease, so admission, which
+accounts the whole root while holding its operation, renews that operation itself
+before committing. The existing transfer
 recovery task is aborted and joined during cleanup before writer release and
 catalog closure; its retry policy remains unchanged. New transfer, tree and
 policy routes use the shared Axum re-export.
