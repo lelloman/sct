@@ -28,6 +28,14 @@ pub(crate) async fn check_fence(
       .bind(&fence.id).bind(&fence.root).bind(fence.epoch).bind(server_epoch).fetch_one(db).await?;
     require(valid, ErrorCode::RevisionConflict)
 }
+/// Restarts the worker lease of an operation this transaction has fenced. Call
+/// it last in a transaction that may outlast the lease: the heartbeat waits for
+/// the row and does not revive a lapsed lease. The row has been locked since
+/// `check_fence`, so nobody can have recovered the operation meanwhile.
+pub(crate) async fn renew_fenced(db: &mut PgConnection, fence: &OperationFence) -> Result<()> {
+    sqlx::query("UPDATE operations SET worker_expires_at=clock_timestamp()+interval '30 seconds' WHERE id=$1").bind(&fence.id).execute(db).await?;
+    Ok(())
+}
 impl Writer {
     /// Foundation operation primitive. Production payload lifecycle follows in M2.
     pub async fn begin_operation(
@@ -69,7 +77,7 @@ impl Writer {
     pub async fn renew_operation(&self, fence: &OperationFence) -> Result<()> {
         let mut tx = self.transaction().await?;
         check_fence(&mut tx, fence, self.epoch).await?;
-        sqlx::query("UPDATE operations SET worker_expires_at=clock_timestamp()+interval '30 seconds' WHERE id=$1").bind(&fence.id).execute(&mut *tx).await?;
+        renew_fenced(&mut tx, fence).await?;
         tx.commit().await?;
         Ok(())
     }
