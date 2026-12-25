@@ -5,6 +5,8 @@ use crate::{
 };
 use sqlx::{PgConnection, Row};
 
+// Checkpoints pin content reachable from the same sources: keep
+// `checkpoint::PIN_ROOT` in step.
 const SOURCES: [&str; 6] = [
     "SELECT id key,manifest FROM file_versions WHERE root_id=$1 AND NOT retired AND id>$2 ORDER BY id LIMIT 1024",
     "SELECT p.id key,v.manifest FROM read_pins p JOIN file_versions v ON v.root_id=p.root_id AND v.id=p.version_id WHERE p.root_id=$1 AND p.expires_at>clock_timestamp() AND p.id>$2 ORDER BY p.id LIMIT 1024",
