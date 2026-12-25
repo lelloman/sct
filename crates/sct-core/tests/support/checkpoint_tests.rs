@@ -475,3 +475,81 @@ async fn checkpoint_export_omits_other_checkpoints_pins() {
     );
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn overlapping_checkpoints_do_not_keep_dropped_content_forever() {
+    let (w, a, db) = setup().await;
+    // keep_versions 1: each upload drops the previous version's content.
+    let r = root(&w, &a, "/overlap", 4000).await;
+    let directory =
+        std::env::temp_dir().join(format!("sct-checkpoint-overlap-{}", uuid::Uuid::new_v4()));
+    let engine = TransferEngine::new(
+        w.clone(),
+        BTreeMap::from([(
+            "one".into(),
+            Arc::new(MemoryStore::default()) as Arc<dyn ObjectStore>,
+        )]),
+        2,
+        3600,
+    )
+    .unwrap()
+    .with_checkpoint_directory(directory.clone());
+    let mut previous: Option<CheckpointInspection> = None;
+    let mut stored = Vec::new();
+    for round in 0..8 {
+        let bytes = format!("round {round}");
+        let upload = ready_bytes(&engine, &w, &a, &r.id, "file", bytes.as_bytes())
+            .await
+            .unwrap();
+        engine.commit_upload(&a, &r.id, &upload).await.unwrap();
+        for _ in 0..5 {
+            engine.tick().await.unwrap();
+        }
+        let checkpoint = w
+            .create_checkpoint(
+                &a,
+                &CreateCheckpointRequest {
+                    idempotency_key: format!("round-{round}").parse().unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            engine.tick().await.unwrap();
+        }
+        let checkpoint = w.checkpoint(&a, &checkpoint.id).await.unwrap();
+        assert_eq!(checkpoint.state, CheckpointState::Exported);
+        // Everything the retained version needs is pinned: recovery demands it.
+        let unpinned: i64 = sqlx::query_scalar("WITH RECURSIVE k(d) AS (SELECT manifest FROM file_versions WHERE NOT retired UNION SELECT e.child FROM content_edges e JOIN k ON e.parent=k.d) SELECT count(*) FROM k WHERE NOT EXISTS(SELECT 1 FROM object_copies c JOIN checkpoint_objects p ON p.generation=c.generation AND p.checkpoint_id=$1 WHERE c.digest=k.d AND c.state='available')")
+            .bind(checkpoint.id.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(unpinned, 0);
+        // The older checkpoint goes only once the newer one exists.
+        if let Some(previous) = previous.replace(checkpoint) {
+            w.release_checkpoint(
+                &a,
+                &previous.id,
+                &ReleaseCheckpointRequest {
+                    expected_revision: previous.revision,
+                    acknowledge_release: true,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        stored.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM object_copies WHERE state='available'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        );
+    }
+    // The current version's copies and those the last checkpoint still pins.
+    assert!(stored.iter().all(|n| *n <= 2 * stored[0]), "{stored:?}");
+    tokio::fs::remove_dir_all(directory).await.unwrap();
+}

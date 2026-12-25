@@ -24,8 +24,21 @@ fn inspect(row: &PgRow) -> Result<CheckpointInspection> {
         created_at_ms: (row.get::<i64, _>("created_ms") as u64).try_into()?,
     })
 }
-/// Copies pinned per capture transaction.
-const PIN_BATCH: i64 = 8192;
+/// Pins one root's copies ($2) of content that something still references: the
+/// sources and edges a sweep starts from (see `graph_work`). A copy without a
+/// reference exists only because an older checkpoint pins it. Pinning it again
+/// would keep it for as long as checkpoints overlap, which is forever.
+const PIN_ROOT: &str = "WITH RECURSIVE referenced(digest) AS (SELECT manifest FROM (
+ SELECT manifest FROM file_versions WHERE root_id=$2 AND NOT retired
+ UNION ALL SELECT v.manifest FROM read_pins p JOIN file_versions v ON v.root_id=p.root_id AND v.id=p.version_id WHERE p.root_id=$2 AND p.expires_at>clock_timestamp()
+ UNION ALL SELECT manifest FROM transfer_sessions WHERE root_id=$2 AND state IN ('open','ready') AND admission<>'rejected'
+ UNION ALL SELECT v.manifest FROM tree_drafts d JOIN file_versions v ON v.root_id=d.root_id AND v.id=d.base_version_id WHERE d.root_id=$2 AND d.state IN ('open','ready')
+ UNION ALL SELECT manifest FROM tree_drafts WHERE root_id=$2 AND state IN ('open','ready') AND manifest IS NOT NULL
+ UNION ALL SELECT e.manifest FROM draft_entries e JOIN tree_drafts d ON d.id=e.draft_id AND d.root_id=e.root_id WHERE e.root_id=$2 AND d.state IN ('open','ready') AND d.manifest IS NULL AND NOT e.removed AND e.manifest IS NOT NULL
+ UNION ALL SELECT manifest FROM graph_pins WHERE root_id=$2 AND (expires_at IS NULL OR expires_at>clock_timestamp())
+) sources UNION SELECT e.child FROM referenced r JOIN content_edges e ON e.root_id=$2 AND e.parent=r.digest),
+pinned AS (INSERT INTO checkpoint_objects(checkpoint_id,generation) SELECT $1,c.generation FROM object_copies c WHERE c.root_id=$2 AND c.state='available' AND c.created_sequence<=$3 AND c.digest IN (SELECT digest FROM referenced) RETURNING generation)
+SELECT COALESCE(sum(c.bytes),0)::bigint FROM pinned p JOIN object_copies c USING(generation)";
 
 impl Writer {
     pub async fn create_checkpoint(
@@ -146,21 +159,16 @@ impl Writer {
         tx.commit().await?;
         inspect(&row)
     }
-    /// One bounded pinning batch. The caller drains old delete intents first.
-    /// Ordinary transactions share this advisory fence, including publication.
+    /// One capture step: the switch to capturing, or the pins of one root. The
+    /// caller drains old delete intents first. Ordinary transactions share the
+    /// advisory fence, including publication. The switch holds it exclusively, so
+    /// they have all finished; from then on the committed phase refuses new ones,
+    /// and pinning a large root must not make them queue for the fence.
     pub async fn advance_checkpoint(&self) -> Result<()> {
         let mut tx = self.control_transaction().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()),73628494)")
             .execute(&mut *tx)
             .await?;
-        let locked: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()),73628493)",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !locked {
-            return Ok(());
-        }
         let Some(barrier)=sqlx::query("SELECT b.*,c.principal_id,c.credential_id,c.state,c.inventory_cursor,c.generation_watermark FROM checkpoint_barrier b JOIN checkpoints c ON c.id=b.checkpoint_id FOR UPDATE OF b,c").fetch_optional(&mut *tx).await? else {return Ok(());};
         let checkpoint: String = barrier.get("checkpoint_id");
         let actor = Actor {
@@ -184,6 +192,14 @@ impl Writer {
             return Ok(());
         }
         if barrier.get::<String, _>("phase") == "draining" {
+            let locked: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()),73628493)",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if !locked {
+                return Ok(());
+            }
             let pending: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM object_copies WHERE state='deleting')",
             )
@@ -203,14 +219,35 @@ impl Writer {
         if barrier.get::<String, _>("state") != "fencing" {
             return Ok(());
         }
-        // One set-based statement per batch: pinning row by row capped capture at
-        // ~128 copies a second, so a catalog of ~80k copies outlasted the export
-        // timeout. A batch stays far below the writer lease's 30 s.
-        let row=sqlx::query("WITH batch AS (SELECT generation,created_sequence,bytes FROM object_copies WHERE state='available' AND created_sequence>$2 AND created_sequence<=$3 ORDER BY created_sequence LIMIT $4), pinned AS (INSERT INTO checkpoint_objects(checkpoint_id,generation) SELECT $1,generation FROM batch) SELECT count(*) n,COALESCE(max(created_sequence),$2) cursor,COALESCE(sum(bytes),0)::bigint bytes FROM batch").bind(&checkpoint).bind(barrier.get::<i64,_>("inventory_cursor")).bind(barrier.get::<i64,_>("generation_watermark")).bind(PIN_BATCH).fetch_one(&mut *tx).await?;
-        let pinned: i64 = row.get("n");
-        let cursor: i64 = row.get("cursor");
-        let bytes: i64 = row.get("bytes");
-        sqlx::query("UPDATE checkpoints SET inventory_cursor=$2,pinned_bytes=pinned_bytes+$3,revision=$4,state=$5 WHERE id=$1").bind(&checkpoint).bind(cursor).bind(bytes).bind(id()).bind(if pinned<PIN_BATCH {"exporting"}else{"fencing"}).execute(&mut *tx).await?;
+        // Content is frozen, so the cursor can simply count the captured roots.
+        let captured: i64 = barrier.get("inventory_cursor");
+        let root: Option<String> =
+            sqlx::query_scalar("SELECT id FROM roots ORDER BY id OFFSET $1 LIMIT 1")
+                .bind(captured)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(root) = root else {
+            sqlx::query("UPDATE checkpoints SET state='exporting',revision=$2 WHERE id=$1")
+                .bind(&checkpoint)
+                .bind(id())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        };
+        let bytes: i64 = sqlx::query_scalar(PIN_ROOT)
+            .bind(&checkpoint)
+            .bind(&root)
+            .bind(barrier.get::<i64, _>("generation_watermark"))
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE checkpoints SET inventory_cursor=$2,pinned_bytes=pinned_bytes+$3,revision=$4 WHERE id=$1")
+            .bind(&checkpoint)
+            .bind(captured + 1)
+            .bind(bytes)
+            .bind(id())
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }

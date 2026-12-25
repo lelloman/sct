@@ -312,8 +312,10 @@ deletion intents wait; already issued exact-generation deletes are retried in
 bounded batches and retain their charges until confirmed. Capture starts only
 when those intents have drained and existing catalog transactions have finished.
 A shared transaction fence covers ordinary catalog writes, including publication
-and lifecycle changes. Capture then freezes those changes while pinning available
-physical generations in batches of 256, ordered by their monotonic sequence.
+and lifecycle changes. Capture then freezes those changes while pinning, one root
+at a time, the available physical generations of content that a retained version,
+reader, upload or draft still references. A copy kept only by an older checkpoint
+is not pinned again, so it can be reclaimed once that checkpoint is released.
 The capture watermark never orders opaque generation identifiers.
 
 Checkpoint inspection and authenticated explicit release remain available during
