@@ -10,6 +10,8 @@ use crate::{
 use sct_protocol::*;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 
+/// Rows of finished plans deleted per tick.
+const PRUNE_BATCH: i64 = 50_000;
 pub(crate) struct Session {
     pub id: String,
     pub root: String,
@@ -239,6 +241,9 @@ impl TransferEngine {
         authorize(&mut tx, actor, root.as_str(), Capability::Write).await?;
         let row=sqlx::query("SELECT *,floor(extract(epoch FROM expires_at)*1000)::bigint expires_ms FROM transfer_sessions WHERE id=$1 AND root_id=$2 AND principal_id=$3").bind(upload.as_str()).bind(root.as_str()).bind(&actor.principal).fetch_one(&mut *tx).await?;
         let mut result = status(&row)?;
+        // Commit found every copy of the plan. The plan is deleted afterwards and
+        // later versions drop its content, so neither can be asked again.
+        let committed = result.upload.state == SessionState::Committed;
         let copies=sqlx::query("SELECT rb.backend_id,COALESCE(sum(c.bytes) FILTER(WHERE c.state='available'),0)::bigint acknowledged,COALESCE(bool_and(COALESCE(c.state='available',false)),false) complete FROM root_backends rb LEFT JOIN session_objects p ON p.root_id=rb.root_id AND p.session_id=$2 LEFT JOIN object_copies c ON c.root_id=p.root_id AND c.digest=p.digest AND c.backend_id=rb.backend_id AND c.state IN ('available','writing') WHERE rb.root_id=$1 GROUP BY rb.backend_id ORDER BY rb.backend_id").bind(root.as_str()).bind(upload.as_str()).fetch_all(&mut *tx).await?;
         result.upload.copies = copies
             .iter()
@@ -246,7 +251,7 @@ impl TransferEngine {
                 Ok(CopyProgress {
                     backend_id: r.get::<String, _>("backend_id").parse()?,
                     acknowledged_bytes: (r.get::<i64, _>("acknowledged") as u64).try_into()?,
-                    state: if r.get::<bool, _>("complete") {
+                    state: if committed || r.get::<bool, _>("complete") {
                         CopyAcknowledgement::Acknowledged
                     } else {
                         CopyAcknowledgement::Pending
@@ -299,6 +304,26 @@ impl TransferEngine {
             let _ = self.writer.finish_operation(&s.fence, true).await;
         }
         self.upload_status(actor, root, upload).await
+    }
+    /// Deletes one batch of the plans of uploads that are over, which nothing reads
+    /// again. A plan is needed until its operation has finished cleaning up.
+    /// Waits while a checkpoint is captured or exported: both need the disk.
+    pub(crate) async fn prune_finished_plans(&self) -> Result<()> {
+        let mut tx = self.writer.transaction().await?;
+        let finished = sqlx::query("SELECT s.root_id,s.id FROM transfer_sessions s JOIN operations o ON o.id=s.operation_id WHERE (s.state IN ('committed','aborted','expired') OR s.admission='rejected') AND o.state IN ('completed','aborted','failed') AND EXISTS(SELECT 1 FROM session_objects p WHERE p.root_id=s.root_id AND p.session_id=s.id) AND NOT EXISTS(SELECT 1 FROM checkpoints WHERE state IN ('fencing','exporting')) LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(finished) = finished {
+            // Only a running upload changes its plan, so the row addresses hold.
+            sqlx::query("DELETE FROM session_objects WHERE ctid=ANY(ARRAY(SELECT ctid FROM session_objects WHERE root_id=$1 AND session_id=$2 LIMIT $3))")
+                .bind(finished.get::<String, _>("root_id"))
+                .bind(finished.get::<String, _>("id"))
+                .bind(PRUNE_BATCH)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
     pub(crate) async fn expand_plan(&self, s: &Session) -> Result<bool> {
         let mut tx = self.writer.transaction().await?;

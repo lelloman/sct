@@ -194,3 +194,66 @@ async fn plan_expansion_resumes_across_calls_and_rejects_deep_flaws() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn finished_uploads_lose_their_plans_and_running_ones_keep_theirs() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/plans", 4000).await;
+    let other = root(&w, &a, "/running", 4000).await;
+    let engine = TransferEngine::new(
+        w.clone(),
+        BTreeMap::from([(
+            "one".into(),
+            Arc::new(MemoryStore::default()) as Arc<dyn ObjectStore>,
+        )]),
+        2,
+        3600,
+    )
+    .unwrap();
+    let running = ready_bytes(&engine, &w, &a, &other.id, "file", b"running")
+        .await
+        .unwrap();
+    let plan = expanded(&db, &running).await;
+    assert!(plan.1 > 0);
+    let aborted = ready_bytes(&engine, &w, &a, &r.id, "file", b"aborted")
+        .await
+        .unwrap();
+    engine.abort_upload(&a, &r.id, &aborted).await.unwrap();
+    for _ in 0..5 {
+        engine.tick().await.unwrap();
+    }
+    let first = ready_bytes(&engine, &w, &a, &r.id, "file", b"first")
+        .await
+        .unwrap();
+    assert!(expanded(&db, &first).await.1 > 0);
+    let receipt = engine.commit_upload(&a, &r.id, &first).await.unwrap();
+    for _ in 0..5 {
+        engine.tick().await.unwrap();
+    }
+    // keep_versions 1: this drops the first version's content as well.
+    let second = ready_bytes(&engine, &w, &a, &r.id, "file", b"second")
+        .await
+        .unwrap();
+    engine.commit_upload(&a, &r.id, &second).await.unwrap();
+    for _ in 0..5 {
+        engine.tick().await.unwrap();
+    }
+    for finished in [&aborted, &first, &second] {
+        assert_eq!(expanded(&db, finished).await, (0, 0));
+    }
+    assert_eq!(expanded(&db, &running).await, plan);
+    // A finished upload still answers as the contract requires, retries included.
+    let status = engine.upload_status(&a, &r.id, &first).await.unwrap();
+    assert_eq!(status.upload.state, SessionState::Committed);
+    status.upload.validate().unwrap();
+    assert_eq!(
+        engine.commit_upload(&a, &r.id, &first).await.unwrap(),
+        receipt
+    );
+    let status = engine.upload_status(&a, &r.id, &aborted).await.unwrap();
+    assert_eq!(status.upload.state, SessionState::Aborted);
+    status.upload.validate().unwrap();
+    // And the running upload can still be published.
+    engine.commit_upload(&a, &other.id, &running).await.unwrap();
+}

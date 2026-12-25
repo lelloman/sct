@@ -102,7 +102,7 @@ identical re-upload has a one-object plan.
 | `ingest.rs` `missing_chunks` | Plan chunks lacking a copy | As above |
 | `ingest.rs` `seal_upload` | Plan chunks must have every copy; writes missing manifest copies | Reused objects are in the plan and checked; their descendants have their copies by the invariant |
 | `publication.rs` `commit_upload` | Every plan object has every copy | As above, plus the reused-proof recheck |
-| `upload.rs` `upload_status` | Per-backend acknowledged bytes and completeness over the plan | Progress counts only plan objects. Completeness stays exact |
+| `upload.rs` `upload_status` | Per-backend acknowledged bytes and completeness over the plan | Progress counts only plan objects. Completeness stays exact. A committed upload always reports its copies acknowledged; its plan is deleted once its operation has finished, after which `acknowledged_bytes` is 0 |
 | GC (`graph_work.rs`) | Seeds from `transfer_sessions.manifest` and walks `content_edges`, not the plan | A reused subtree stays reachable from the open session's manifest and is never swept under it |
 
 ## Invalidation
