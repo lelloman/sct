@@ -643,3 +643,52 @@ async fn released_checkpoints_lose_their_pins_and_others_keep_theirs() {
     assert_eq!(copies_in(&db, &pins, "deleted").await, 0);
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn checkpoint_captures_every_root_in_one_tick() {
+    let (w, a, db) = setup().await;
+    let engine = TransferEngine::new(
+        w.clone(),
+        BTreeMap::from([(
+            "one".into(),
+            Arc::new(MemoryStore::default()) as Arc<dyn ObjectStore>,
+        )]),
+        2,
+        3600,
+    )
+    .unwrap();
+    for path in ["/one", "/two", "/three"] {
+        let r = root(&w, &a, path, 1000).await;
+        let upload = ready_bytes(&engine, &w, &a, &r.id, "file", b"bytes")
+            .await
+            .unwrap();
+        engine.commit_upload(&a, &r.id, &upload).await.unwrap();
+        engine.tick().await.unwrap();
+    }
+    let checkpoint = w
+        .create_checkpoint(
+            &a,
+            &CreateCheckpointRequest {
+                idempotency_key: "all-roots".parse().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    engine.tick().await.unwrap(); // Drains, then starts the capture.
+    assert_eq!(
+        w.checkpoint(&a, &checkpoint.id).await.unwrap().state,
+        CheckpointState::Fencing
+    );
+    engine.tick().await.unwrap();
+    assert_eq!(
+        w.checkpoint(&a, &checkpoint.id).await.unwrap().state,
+        CheckpointState::Exporting
+    );
+    let roots: i64 = sqlx::query_scalar("SELECT count(DISTINCT c.root_id) FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1")
+        .bind(checkpoint.id.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(roots, 3);
+}

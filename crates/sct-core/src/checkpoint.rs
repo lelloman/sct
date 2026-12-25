@@ -174,12 +174,13 @@ impl Writer {
     /// advisory fence, including publication. The switch holds it exclusively, so
     /// they have all finished; from then on the committed phase refuses new ones,
     /// and pinning a large root must not make them queue for the fence.
-    pub async fn advance_checkpoint(&self) -> Result<()> {
+    /// True after pinning a root: the next step can follow at once.
+    pub async fn advance_checkpoint(&self) -> Result<bool> {
         let mut tx = self.control_transaction().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()),73628494)")
             .execute(&mut *tx)
             .await?;
-        let Some(barrier)=sqlx::query("SELECT b.*,c.principal_id,c.credential_id,c.state,c.inventory_cursor,c.generation_watermark FROM checkpoint_barrier b JOIN checkpoints c ON c.id=b.checkpoint_id FOR UPDATE OF b,c").fetch_optional(&mut *tx).await? else {return Ok(());};
+        let Some(barrier)=sqlx::query("SELECT b.*,c.principal_id,c.credential_id,c.state,c.inventory_cursor,c.generation_watermark FROM checkpoint_barrier b JOIN checkpoints c ON c.id=b.checkpoint_id FOR UPDATE OF b,c").fetch_optional(&mut *tx).await? else {return Ok(false);};
         let checkpoint: String = barrier.get("checkpoint_id");
         let actor = Actor {
             principal: barrier.get("principal_id"),
@@ -199,7 +200,7 @@ impl Writer {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(false);
         }
         if barrier.get::<String, _>("phase") == "draining" {
             let locked: bool = sqlx::query_scalar(
@@ -208,7 +209,7 @@ impl Writer {
             .fetch_one(&mut *tx)
             .await?;
             if !locked {
-                return Ok(());
+                return Ok(false);
             }
             let pending: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM object_copies WHERE state='deleting')",
@@ -216,7 +217,7 @@ impl Writer {
             .fetch_one(&mut *tx)
             .await?;
             if pending {
-                return Ok(());
+                return Ok(false);
             }
             sqlx::query("UPDATE checkpoint_barrier SET phase='capturing',server_epoch=$1")
                 .bind(self.epoch)
@@ -224,10 +225,10 @@ impl Writer {
                 .await?;
             sqlx::query("UPDATE checkpoints SET generation_watermark=(SELECT COALESCE(max(created_sequence),0) FROM object_copies),revision=$2 WHERE id=$1").bind(&checkpoint).bind(id()).execute(&mut *tx).await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(false);
         }
         if barrier.get::<String, _>("state") != "fencing" {
-            return Ok(());
+            return Ok(false);
         }
         // Content is frozen, so the cursor can simply count the captured roots.
         let captured: i64 = barrier.get("inventory_cursor");
@@ -243,7 +244,7 @@ impl Writer {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            return Ok(());
+            return Ok(false);
         };
         let bytes: i64 = sqlx::query_scalar(PIN_ROOT)
             .bind(&checkpoint)
@@ -259,10 +260,11 @@ impl Writer {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
     /// Deletes one batch of the pins of released checkpoints and returns its size.
-    /// They protect nothing, but the table and its index grow with them. Release is final, so no lock is needed against a checkpoint's state.
+    /// They protect nothing, but the table and its index grow with them. Release
+    /// is final, so no lock is needed against a checkpoint's state.
     /// Waits while a checkpoint is captured or exported: both need the disk.
     pub(crate) async fn prune_released_pins(&self) -> Result<u64> {
         let mut tx = self.control_transaction().await?;
@@ -342,7 +344,9 @@ impl crate::transfer_io::TransferEngine {
                 tx.commit().await?;
             }
         }
-        self.writer.advance_checkpoint().await?;
+        // One transaction per root, but no wait for the next tick between them:
+        // content changes are refused until the last root is pinned.
+        while self.writer.advance_checkpoint().await? {}
         self.export_ready_checkpoint().await?;
         Ok(true)
     }
