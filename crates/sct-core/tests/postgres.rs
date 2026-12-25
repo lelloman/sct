@@ -218,7 +218,6 @@ async fn management_catalog_rejects_invalid_states_and_rolls_back_audit() {
         "UPDATE maintenance_jobs SET processed=-1",
         "UPDATE checkpoints SET state='complete'",
         "UPDATE checkpoints SET generation_watermark=-1",
-        "INSERT INTO checkpoint_objects VALUES('c','missing-generation')",
         "INSERT INTO maintenance_jobs(id,root_id,principal_id,run_principal_id,key,request,kind,revision) VALUES('j2','r','p','p','key','{}','mirror_repair','rev')",
         "INSERT INTO integrity_findings(id,root_id,job_id,digest,kind) VALUES('f','r','missing-job',repeat('a',64),'missing')",
     ] {

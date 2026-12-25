@@ -29,7 +29,7 @@ fn inspect(row: &PgRow) -> Result<CheckpointInspection> {
 /// reference exists only because an older checkpoint pins it. Pinning it again
 /// would keep it for as long as checkpoints overlap, which is forever.
 /// Generations are random, so the pins go in sorted: in any other order nearly
-/// every row reads and logs a different page of the two pin indexes.
+/// every row reads and logs a different page of the pin index.
 const PIN_ROOT: &str = "WITH RECURSIVE referenced(digest) AS (SELECT manifest FROM (
  SELECT manifest FROM file_versions WHERE root_id=$2 AND NOT retired
  UNION ALL SELECT v.manifest FROM read_pins p JOIN file_versions v ON v.root_id=p.root_id AND v.id=p.version_id WHERE p.root_id=$2 AND p.expires_at>clock_timestamp()
@@ -41,6 +41,11 @@ const PIN_ROOT: &str = "WITH RECURSIVE referenced(digest) AS (SELECT manifest FR
 ) sources UNION SELECT e.child FROM referenced r JOIN content_edges e ON e.root_id=$2 AND e.parent=r.digest),
 pinned AS (INSERT INTO checkpoint_objects(checkpoint_id,generation) SELECT $1,c.generation FROM object_copies c WHERE c.root_id=$2 AND c.state='available' AND c.created_sequence<=$3 AND c.digest IN (SELECT digest FROM referenced) ORDER BY c.generation RETURNING generation)
 SELECT COALESCE(sum(c.bytes),0)::bigint FROM pinned p JOIN object_copies c USING(generation)";
+
+/// True when an unreleased checkpoint pins copy `c`. The scalar subquery keeps
+/// this a primary-key probe per unreleased checkpoint: as a join, the planner may
+/// read every pin instead.
+pub(crate) const PINNED: &str = "EXISTS(SELECT 1 FROM checkpoints k WHERE k.state<>'released' AND (SELECT true FROM checkpoint_objects o WHERE o.checkpoint_id=k.id AND o.generation=c.generation))";
 
 /// Released pins deleted per tick: small enough not to hold up the other work.
 const PRUNE_BATCH: i64 = 50_000;
@@ -257,8 +262,7 @@ impl Writer {
         Ok(())
     }
     /// Deletes one batch of the pins of released checkpoints and returns its size.
-    /// They protect nothing, but the indexes every capture writes to grow with
-    /// them. Release is final, so no lock is needed against a checkpoint's state.
+    /// They protect nothing, but the table and its index grow with them. Release is final, so no lock is needed against a checkpoint's state.
     /// Waits while a checkpoint is captured or exported: both need the disk.
     pub(crate) async fn prune_released_pins(&self) -> Result<u64> {
         let mut tx = self.control_transaction().await?;
@@ -282,7 +286,7 @@ impl Writer {
 }
 /// Both queued cleanup and new deletion decisions must consult durable pins.
 pub(crate) async fn protected(db: &mut sqlx::PgConnection, generation: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints c ON c.id=o.checkpoint_id WHERE o.generation=$1 AND c.state<>'released')").bind(generation).fetch_one(db).await?)
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM checkpoints k JOIN checkpoint_objects o ON o.checkpoint_id=k.id WHERE o.generation=$1 AND k.state<>'released')").bind(generation).fetch_one(db).await?)
 }
 
 impl crate::transfer_io::TransferEngine {

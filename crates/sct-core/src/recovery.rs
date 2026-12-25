@@ -82,6 +82,10 @@ async fn checked_path(base: &Path, object: &CheckpointObject) -> Result<PathBuf>
     )?;
     Ok(candidate)
 }
+/// Catalog schemas this version restores. Migration 30 only dropped an index and
+/// two constraints, so a catalog of schema 29 has the same tables and columns.
+const SCHEMAS: std::ops::RangeInclusive<i64> = 29..=30;
+
 async fn inspect_package(package: &Path) -> Result<CheckpointDescriptor> {
     let mut descriptor_file = BufReader::new(
         tokio::fs::File::open(package.join("descriptor.json"))
@@ -118,7 +122,7 @@ async fn inspect_package(package: &Path) -> Result<CheckpointDescriptor> {
     )?;
     require(
         header.format == 1
-            && header.schema_version == 29
+            && SCHEMAS.contains(&header.schema_version)
             && header.checkpoint_id == descriptor.checkpoint_id
             && header.generation_watermark == descriptor.generation_watermark,
         ErrorCode::IntegrityFailure,
@@ -269,7 +273,7 @@ impl crate::catalog::Catalog {
         let descriptor = verify_checkpoint_package(package, payloads).await?;
         let header = header(package).await?;
         require(
-            header.format == 1 && header.schema_version == 29,
+            header.format == 1 && SCHEMAS.contains(&header.schema_version),
             ErrorCode::UnsupportedOperation,
         )?;
         let payloads = tokio::fs::canonicalize(payloads).await.map_err(io)?;
@@ -322,7 +326,7 @@ impl crate::catalog::Catalog {
             .await?;
         let tables:Vec<String>=sqlx::query_scalar("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename<>'_sqlx_migrations' ORDER BY tablename").fetch_all(&mut *tx).await?;
         require(tables == header.tables, ErrorCode::IntegrityFailure)?;
-        let migrations=sqlx::query("SELECT version,encode(checksum,'hex') checksum FROM _sqlx_migrations WHERE success ORDER BY version").fetch_all(&mut *tx).await?;
+        let migrations=sqlx::query("SELECT version,encode(checksum,'hex') checksum FROM _sqlx_migrations WHERE success AND version<=$1 ORDER BY version").bind(header.schema_version).fetch_all(&mut *tx).await?;
         let mut hash = Sha256::new();
         for migration in migrations {
             hash.update(migration.get::<i64, _>("version").to_be_bytes());

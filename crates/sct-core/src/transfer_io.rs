@@ -1,6 +1,7 @@
 //! Fenced durable physical-copy transitions. HTTP/session policy lives above this
 //! layer; all I/O is outside SQL transactions and bounded by an object at a time.
 use crate::{
+    checkpoint::PINNED,
     content_catalog::{invalidate_proofs, lock_content_root},
     error::{Error, Result, id, require},
     lease::Writer,
@@ -267,7 +268,7 @@ impl TransferEngine {
                 .fetch_one(&mut *tx)
                 .await?;
             // Only copies a publication dropped were counted as pending cleanup.
-            let moved=sqlx::query("WITH previous AS (SELECT c.generation,c.pending_charge FROM object_copies c WHERE c.operation_id=$1 AND c.allocation_id=$2 AND c.state='available' AND EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') FOR UPDATE OF c), moved AS (UPDATE object_copies c SET allocation_id=$3,pending_charge=false FROM previous p WHERE c.generation=p.generation RETURNING c.bytes,p.pending_charge) SELECT COALESCE(sum(bytes),0)::bigint bytes,COALESCE(sum(bytes) FILTER (WHERE pending_charge),0)::bigint pending FROM moved").bind(&fence.id).bind(&staging).bind(&retained).fetch_one(&mut *tx).await?;
+            let moved=sqlx::query(&format!("WITH previous AS (SELECT c.generation,c.pending_charge FROM object_copies c WHERE c.operation_id=$1 AND c.allocation_id=$2 AND c.state='available' AND {PINNED} FOR UPDATE OF c), moved AS (UPDATE object_copies c SET allocation_id=$3,pending_charge=false FROM previous p WHERE c.generation=p.generation RETURNING c.bytes,p.pending_charge) SELECT COALESCE(sum(bytes),0)::bigint bytes,COALESCE(sum(bytes) FILTER (WHERE pending_charge),0)::bigint pending FROM moved")).bind(&fence.id).bind(&staging).bind(&retained).fetch_one(&mut *tx).await?;
             let bytes: i64 = moved.get("bytes");
             let pending: i64 = moved.get("pending");
             if bytes == 0 {
@@ -374,7 +375,7 @@ impl TransferEngine {
         }
         // A copy an unreleased checkpoint pins counts as live: it stays charged
         // and is reconsidered by a later sweep once the checkpoint is released.
-        let candidates=sqlx::query("SELECT c.generation,EXISTS(SELECT 1 FROM graph_marks m WHERE m.root_id=c.root_id AND m.digest=c.digest AND m.scan_id=s.scan_id) OR EXISTS(SELECT 1 FROM checkpoint_objects o JOIN checkpoints k ON k.id=o.checkpoint_id WHERE o.generation=c.generation AND k.state<>'released') live FROM object_copies c JOIN graph_scans s ON s.root_id=c.root_id WHERE c.root_id=$1 AND c.state='available' AND c.generation>s.after_key ORDER BY c.generation LIMIT $2")
+        let candidates=sqlx::query(&format!("SELECT c.generation,EXISTS(SELECT 1 FROM graph_marks m WHERE m.root_id=c.root_id AND m.digest=c.digest AND m.scan_id=s.scan_id) OR {PINNED} live FROM object_copies c JOIN graph_scans s ON s.root_id=c.root_id WHERE c.root_id=$1 AND c.state='available' AND c.generation>s.after_key ORDER BY c.generation LIMIT $2"))
             .bind(&fence.root).bind(SWEEP_BATCH).fetch_all(&mut *tx).await?;
         // The reachability proof and deletion intent share one root transaction.
         for candidate in &candidates {

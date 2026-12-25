@@ -343,4 +343,4 @@ The initial walk of an eager draft and any full subtree load during validation
 are bounded work items as before; validation runs after any expansion it
 queued, then makes one more pass for rows inserted before its cursor.
 Checkpoint recovery restores the index with the catalog it
-belongs to (checkpoint schema version 29).
+belongs to (since checkpoint schema version 29).
