@@ -472,6 +472,7 @@ async fn purge_completes_while_a_checkpoint_pins_the_content() {
         pinned_deleted(db.clone(), checkpoint.id.as_str().into()).await,
         0
     );
+    let pins = pinned_generations(&db, &checkpoint.id).await;
     w.release_checkpoint(
         &a,
         &checkpoint.id,
@@ -500,7 +501,7 @@ async fn purge_completes_while_a_checkpoint_pins_the_content() {
     for _ in 0..10 {
         e.tick().await.unwrap();
     }
-    assert!(pinned_deleted(db.clone(), checkpoint.id.as_str().into()).await > 0);
+    assert!(copies_in(&db, &pins, "deleted").await > 0);
     let _ = tokio::fs::remove_dir_all(directory).await;
 }
 
@@ -570,6 +571,7 @@ async fn retention_does_not_hold_the_root_while_a_checkpoint_pins_the_dropped_co
     };
     let id: String = checkpoint.id.as_str().into();
     assert_eq!(pinned(db.clone(), id.clone(), "deleted").await, 0);
+    let pins = pinned_generations(&db, &checkpoint.id).await;
     w.release_checkpoint(
         &a,
         &checkpoint.id,
@@ -598,7 +600,7 @@ async fn retention_does_not_hold_the_root_while_a_checkpoint_pins_the_dropped_co
     for _ in 0..10 {
         e.tick().await.unwrap();
     }
-    assert_eq!(pinned(db.clone(), id, "available").await, 0);
+    assert_eq!(copies_in(&db, &pins, "available").await, 0);
     // Every charge was released exactly once: staging is empty and the root's
     // allocation holds just its live copies.
     let staging: (i64, i64, i64) = sqlx::query_as(

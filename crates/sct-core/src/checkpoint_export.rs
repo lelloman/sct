@@ -338,12 +338,13 @@ impl Writer {
     ) -> Result<CheckpointInventoryPage> {
         let mut tx = self.control_transaction().await?;
         auth::admin(&mut tx, actor).await?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM checkpoints WHERE id=$1)")
-                .bind(checkpoint.as_str())
-                .fetch_one(&mut *tx)
-                .await?;
-        require(exists, ErrorCode::NotFound)?;
+        let state: String = sqlx::query_scalar("SELECT state FROM checkpoints WHERE id=$1")
+            .bind(checkpoint.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error(ErrorCode::NotFound))?;
+        // Its pins are being deleted: a page could be incomplete.
+        require(state != "released", ErrorCode::RevisionConflict)?;
         let scope = format!("checkpoint-inventory:{}", checkpoint.as_str());
         let after: i64 = match &request.cursor {
             Some(c) => {

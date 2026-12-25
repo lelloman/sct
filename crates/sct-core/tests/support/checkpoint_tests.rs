@@ -78,6 +78,7 @@ async fn checkpoint_capture_fences_publication_and_failed_restart_keeps_pins() {
     engine.tick().await.unwrap();
     let deleted:i64=sqlx::query_scalar("SELECT count(*) FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 AND c.state='deleted'").bind(checkpoint.id.as_str()).fetch_one(&db).await.unwrap();
     assert_eq!(deleted, 0);
+    let pins = pinned_generations(&db, &checkpoint.id).await;
     assert_eq!(
         resumed
             .release_checkpoint(
@@ -113,8 +114,8 @@ async fn checkpoint_capture_fences_publication_and_failed_restart_keeps_pins() {
     for _ in 0..5 {
         engine.tick().await.unwrap();
     }
-    let deleted:i64=sqlx::query_scalar("SELECT count(*) FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 AND c.state='deleted'").bind(checkpoint.id.as_str()).fetch_one(&db).await.unwrap();
-    assert!(deleted > 0);
+    assert!(copies_in(&db, &pins, "deleted").await > 0);
+    assert!(pinned_generations(&db, &checkpoint.id).await.is_empty());
 }
 
 #[tokio::test]
@@ -403,8 +404,8 @@ async fn checkpoint_export_omits_other_checkpoints_pins() {
         .unwrap();
     engine.commit_upload(&a, &r.id, &upload).await.unwrap();
     engine.tick().await.unwrap();
-    // The first checkpoint is released and the second stays exported; the pin
-    // rows of both survive in the catalog.
+    // The first checkpoint is released and the second stays exported. With no idle
+    // tick between them, the pin rows of both are still in the catalog.
     let mut last = None;
     for key in ["first", "second", "third"] {
         let checkpoint = w
@@ -551,5 +552,94 @@ async fn overlapping_checkpoints_do_not_keep_dropped_content_forever() {
     }
     // The current version's copies and those the last checkpoint still pins.
     assert!(stored.iter().all(|n| *n <= 2 * stored[0]), "{stored:?}");
+    tokio::fs::remove_dir_all(directory).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn released_checkpoints_lose_their_pins_and_others_keep_theirs() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/prune", 4000).await;
+    let directory =
+        std::env::temp_dir().join(format!("sct-checkpoint-prune-{}", uuid::Uuid::new_v4()));
+    let engine = TransferEngine::new(
+        w.clone(),
+        BTreeMap::from([(
+            "one".into(),
+            Arc::new(MemoryStore::default()) as Arc<dyn ObjectStore>,
+        )]),
+        2,
+        3600,
+    )
+    .unwrap()
+    .with_checkpoint_directory(directory.clone());
+    let upload = ready_bytes(&engine, &w, &a, &r.id, "file", b"bytes")
+        .await
+        .unwrap();
+    engine.commit_upload(&a, &r.id, &upload).await.unwrap();
+    engine.tick().await.unwrap();
+    let create = async |key: &str| {
+        w.create_checkpoint(
+            &a,
+            &CreateCheckpointRequest {
+                idempotency_key: key.parse().unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let mut exported = Vec::new();
+    for key in ["old", "kept"] {
+        let checkpoint = create(key).await;
+        for _ in 0..10 {
+            engine.tick().await.unwrap();
+        }
+        let checkpoint = w.checkpoint(&a, &checkpoint.id).await.unwrap();
+        assert_eq!(checkpoint.state, CheckpointState::Exported);
+        exported.push(checkpoint);
+    }
+    let (old, kept) = (&exported[0], &exported[1]);
+    let pins = pinned_generations(&db, &kept.id).await;
+    assert!(!pins.is_empty());
+    assert_eq!(pinned_generations(&db, &old.id).await, pins);
+    let released = w
+        .release_checkpoint(
+            &a,
+            &old.id,
+            &ReleaseCheckpointRequest {
+                expected_revision: old.revision.clone(),
+                acknowledge_release: true,
+            },
+        )
+        .await
+        .unwrap();
+    let page = ListRequest {
+        limit: 10.try_into().unwrap(),
+        cursor: None,
+    };
+    assert_eq!(
+        w.checkpoint_inventory(&a, &old.id, &page)
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::RevisionConflict
+    );
+    // Nothing is pruned while another checkpoint is being captured.
+    let next = create("next").await;
+    engine.tick().await.unwrap();
+    assert_eq!(
+        w.checkpoint(&a, &next.id).await.unwrap().state,
+        CheckpointState::Fencing
+    );
+    assert_eq!(pinned_generations(&db, &old.id).await, pins);
+    for _ in 0..10 {
+        engine.tick().await.unwrap();
+    }
+    assert!(pinned_generations(&db, &old.id).await.is_empty());
+    assert_eq!(pinned_generations(&db, &kept.id).await, pins);
+    assert_eq!(pinned_generations(&db, &next.id).await, pins);
+    // The record stays, and the content is still there for the others.
+    assert_eq!(w.checkpoint(&a, &old.id).await.unwrap(), released);
+    assert_eq!(copies_in(&db, &pins, "deleted").await, 0);
     tokio::fs::remove_dir_all(directory).await.unwrap();
 }

@@ -28,6 +28,8 @@ fn inspect(row: &PgRow) -> Result<CheckpointInspection> {
 /// sources and edges a sweep starts from (see `graph_work`). A copy without a
 /// reference exists only because an older checkpoint pins it. Pinning it again
 /// would keep it for as long as checkpoints overlap, which is forever.
+/// Generations are random, so the pins go in sorted: in any other order nearly
+/// every row reads and logs a different page of the two pin indexes.
 const PIN_ROOT: &str = "WITH RECURSIVE referenced(digest) AS (SELECT manifest FROM (
  SELECT manifest FROM file_versions WHERE root_id=$2 AND NOT retired
  UNION ALL SELECT v.manifest FROM read_pins p JOIN file_versions v ON v.root_id=p.root_id AND v.id=p.version_id WHERE p.root_id=$2 AND p.expires_at>clock_timestamp()
@@ -37,8 +39,11 @@ const PIN_ROOT: &str = "WITH RECURSIVE referenced(digest) AS (SELECT manifest FR
  UNION ALL SELECT e.manifest FROM draft_entries e JOIN tree_drafts d ON d.id=e.draft_id AND d.root_id=e.root_id WHERE e.root_id=$2 AND d.state IN ('open','ready') AND d.manifest IS NULL AND NOT e.removed AND e.manifest IS NOT NULL
  UNION ALL SELECT manifest FROM graph_pins WHERE root_id=$2 AND (expires_at IS NULL OR expires_at>clock_timestamp())
 ) sources UNION SELECT e.child FROM referenced r JOIN content_edges e ON e.root_id=$2 AND e.parent=r.digest),
-pinned AS (INSERT INTO checkpoint_objects(checkpoint_id,generation) SELECT $1,c.generation FROM object_copies c WHERE c.root_id=$2 AND c.state='available' AND c.created_sequence<=$3 AND c.digest IN (SELECT digest FROM referenced) RETURNING generation)
+pinned AS (INSERT INTO checkpoint_objects(checkpoint_id,generation) SELECT $1,c.generation FROM object_copies c WHERE c.root_id=$2 AND c.state='available' AND c.created_sequence<=$3 AND c.digest IN (SELECT digest FROM referenced) ORDER BY c.generation RETURNING generation)
 SELECT COALESCE(sum(c.bytes),0)::bigint FROM pinned p JOIN object_copies c USING(generation)";
+
+/// Released pins deleted per tick: small enough not to hold up the other work.
+const PRUNE_BATCH: i64 = 50_000;
 
 impl Writer {
     pub async fn create_checkpoint(
@@ -251,6 +256,29 @@ impl Writer {
         tx.commit().await?;
         Ok(())
     }
+    /// Deletes one batch of the pins of released checkpoints and returns its size.
+    /// They protect nothing, but the indexes every capture writes to grow with
+    /// them. Release is final, so no lock is needed against a checkpoint's state.
+    /// Waits while a checkpoint is captured or exported: both need the disk.
+    pub(crate) async fn prune_released_pins(&self) -> Result<u64> {
+        let mut tx = self.control_transaction().await?;
+        let released: Option<String> = sqlx::query_scalar("SELECT c.id FROM checkpoints c WHERE c.state='released' AND EXISTS(SELECT 1 FROM checkpoint_objects o WHERE o.checkpoint_id=c.id) AND NOT EXISTS(SELECT 1 FROM checkpoints b WHERE b.state IN ('fencing','exporting')) ORDER BY c.created_at,c.id LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(released) = released else {
+            return Ok(0);
+        };
+        // Pins are never updated and only this worker deletes them, so their
+        // physical row addresses cannot change under this statement.
+        let pruned = sqlx::query("DELETE FROM checkpoint_objects WHERE ctid=ANY(ARRAY(SELECT ctid FROM checkpoint_objects WHERE checkpoint_id=$1 LIMIT $2))")
+            .bind(&released)
+            .bind(PRUNE_BATCH)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(pruned)
+    }
 }
 /// Both queued cleanup and new deletion decisions must consult durable pins.
 pub(crate) async fn protected(db: &mut sqlx::PgConnection, generation: &str) -> Result<bool> {
@@ -270,6 +298,7 @@ impl crate::transfer_io::TransferEngine {
                 .await?
         };
         let Some(phase) = phase else {
+            self.writer.prune_released_pins().await?;
             return Ok(false);
         };
         if phase == "draining" {

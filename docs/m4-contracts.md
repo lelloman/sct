@@ -322,7 +322,10 @@ Checkpoint inspection and authenticated explicit release remain available during
 capture. A server replacement marks an interrupted capture failed, removes its
 service barrier and retains all recorded generation pins. Garbage collection and
 mirror repair cannot retire a pinned generation. Release requires an exact
-revision and explicit acknowledgement. This step provides the core coordinator;
+revision and explicit acknowledgement. A released checkpoint keeps its record
+but not its pins: the service deletes them in batches while no checkpoint is
+being captured or exported, and its inventory is refused with
+`revision_conflict`. This step provides the core coordinator;
 the export artifact and HTTP workflow follow in SCT-51.
 
 ### Checkpoint export (SCT-51)
