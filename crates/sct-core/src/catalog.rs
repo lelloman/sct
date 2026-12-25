@@ -229,6 +229,13 @@ impl Catalog {
                 include_str!("../migrations/0029_tree_reuse.sql").into(),
                 false,
             ),
+            sqlx::migrate::Migration::new(
+                30,
+                "cheap_checkpoint_pins".into(),
+                sqlx::migrate::MigrationType::Simple,
+                include_str!("../migrations/0030_cheap_checkpoint_pins.sql").into(),
+                false,
+            ),
         ];
         let migrator = sqlx::migrate::Migrator {
             migrations: migrations.into(),

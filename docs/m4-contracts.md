@@ -317,6 +317,9 @@ at a time, the available physical generations of content that a retained version
 reader, upload or draft still references. A copy kept only by an older checkpoint
 is not pinned again, so it can be reclaimed once that checkpoint is released.
 The capture watermark never orders opaque generation identifiers.
+Pins have no foreign keys, because checking each one dominated capture: capture
+reads them from the copies themselves, neither copies nor checkpoints are ever
+deleted from the catalog, and recovery checks every pin it restores.
 
 Checkpoint inspection and authenticated explicit release remain available during
 capture. A server replacement marks an interrupted capture failed, removes its

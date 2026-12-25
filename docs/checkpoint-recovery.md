@@ -87,12 +87,12 @@ Content-Type: application/json
 Use an explicitly selected empty PostgreSQL catalog and a separate empty local
 payload destination. An empty already migrated ScT catalog is accepted; existing
 application data or unrelated tables are refused. The supplied package must use
-the current catalog schema version and migration checksums. Unsupported formats
-are rejected before recovery writes. Recovery never opens the old catalog's
-backend destinations or resolves its credential references. Schema 27 (the
-storage wake schedule, after schema 26's retention time floor) is the current
-version; packages exported at schema 26 or earlier are refused and must be
-re-exported from an upgraded catalog.
+catalog schema version 29 or 30, with matching migration checksums. Unsupported
+formats are rejected before recovery writes. Recovery never opens the old
+catalog's backend destinations or resolves its credential references. Schema 30
+is the current version. It only dropped an index and two constraints of the
+checkpoint pins, so packages of schema 29 are restored as they are; older ones
+are refused and must be re-exported from an upgraded catalog.
 
 ```sh
 # Set this variable securely to the isolated database connection string.

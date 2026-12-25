@@ -389,3 +389,113 @@ async fn independent_recovery_restores_files_and_trees_without_production_or_idp
     assert_eq!(lease_count, 1);
     tokio::fs::remove_dir_all(base).await.unwrap();
 }
+
+/// Edits a package's catalog lines and updates the digest in its descriptor.
+async fn rewrite_catalog(package: &std::path::Path, edit: impl FnOnce(&mut Vec<String>)) {
+    use sha2::{Digest, Sha256};
+    let path = package.join("catalog.jsonl");
+    let text = tokio::fs::read_to_string(&path).await.unwrap();
+    let mut lines: Vec<String> = text.lines().map(Into::into).collect();
+    edit(&mut lines);
+    let text = lines.join("\n") + "\n";
+    tokio::fs::write(&path, &text).await.unwrap();
+    let path = package.join("descriptor.json");
+    let mut descriptor: serde_json::Value =
+        serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    descriptor["catalog_digest"] = json!(format!("{:x}", Sha256::digest(&text)));
+    tokio::fs::write(&path, format!("{descriptor}\n"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn recovery_accepts_the_previous_schema_and_rejects_a_dangling_pin() {
+    use sha2::{Digest, Sha256};
+    use sqlx::Row;
+    let (w, a, db) = setup().await;
+    let root = root(&w, &a, "/schemas", 4000).await;
+    let base = std::env::temp_dir().join(format!("sct-recovery-{}", uuid::Uuid::new_v4()));
+    let payloads = base.join("payloads");
+    tokio::fs::create_dir_all(&payloads).await.unwrap();
+    let memory = Arc::new(MemoryStore::default()) as Arc<dyn ObjectStore>;
+    let stores = BTreeMap::from([("one".into(), memory)]);
+    let engine = TransferEngine::new(w.clone(), stores.clone(), 2, 3600)
+        .unwrap()
+        .with_checkpoint_directory(base.join("artifacts"));
+    let upload = ready_bytes(&engine, &w, &a, &root.id, "file", b"kept")
+        .await
+        .unwrap();
+    engine.commit_upload(&a, &root.id, &upload).await.unwrap();
+    engine.tick().await.unwrap();
+    let checkpoint = w
+        .create_checkpoint(
+            &a,
+            &CreateCheckpointRequest {
+                idempotency_key: "schemas".parse().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        engine.tick().await.unwrap();
+    }
+    let pins = pinned_generations(&db, &checkpoint.id).await;
+    assert!(!pins.is_empty());
+    // No constraint checks the pins any more: capture must only write real ones.
+    assert_eq!(copies_in(&db, &pins, "available").await, pins.len() as i64);
+    let package = base.join("artifacts").join(checkpoint.id.as_str());
+    sct_core::recovery::copy_checkpoint_payloads(&package, &stores, &payloads)
+        .await
+        .unwrap();
+    let recover = async |name: &str| {
+        let destination = base.join(name);
+        tokio::fs::create_dir(&destination).await.unwrap();
+        let (catalog, target) = support::database().await;
+        let result = catalog
+            .recover_checkpoint(&package, &payloads, &destination, true)
+            .await;
+        (result, target)
+    };
+    let dangling = json!({"table":"checkpoint_objects","row":{"checkpoint_id":checkpoint.id,"generation":"missing"}});
+    rewrite_catalog(&package, |lines| lines.push(dangling.to_string())).await;
+    let (result, _) = recover("dangling").await;
+    assert_eq!(result.unwrap_err().0, ErrorCode::IntegrityFailure);
+    // Exactly what schema 29 exported: its header names only the older migrations.
+    let mut digest = Sha256::new();
+    for row in sqlx::query("SELECT version,encode(checksum,'hex') checksum FROM _sqlx_migrations WHERE version<=29 ORDER BY version")
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    {
+        digest.update(row.get::<i64, _>("version").to_be_bytes());
+        digest.update(row.get::<String, _>("checksum").as_bytes());
+    }
+    let digest = format!("{:x}", digest.finalize());
+    let with_schema = |version: i64| {
+        let digest = digest.clone();
+        move |lines: &mut Vec<String>| {
+            let mut header: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+            header["schema_version"] = json!(version);
+            header["schema_digest"] = json!(digest);
+            lines[0] = header.to_string();
+        }
+    };
+    rewrite_catalog(&package, |lines| {
+        assert_eq!(lines.pop().unwrap(), dangling.to_string());
+    })
+    .await;
+    rewrite_catalog(&package, with_schema(28)).await;
+    assert!(recover("older").await.0.is_err());
+    rewrite_catalog(&package, with_schema(30)).await;
+    assert!(recover("mismatched").await.0.is_err());
+    rewrite_catalog(&package, with_schema(29)).await;
+    let (result, target) = recover("previous").await;
+    result.unwrap();
+    assert_eq!(pinned_generations(&target, &checkpoint.id).await, pins);
+    assert_eq!(
+        copies_in(&target, &pins, "available").await,
+        pins.len() as i64
+    );
+    tokio::fs::remove_dir_all(base).await.unwrap();
+}
