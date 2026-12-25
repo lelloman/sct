@@ -42,8 +42,12 @@ pub(crate) fn identifier(value: &str) -> Result<String> {
     )?;
     Ok(format!("\"{value}\""))
 }
+/// Rows per cursor fetch.
+const EXPORT_BATCH: usize = 1024;
+/// Checkpoint directories are often on network storage; write in large blocks.
+const EXPORT_BUFFER: usize = 1 << 20;
 struct Artifact {
-    file: tokio::fs::File,
+    file: tokio::io::BufWriter<tokio::fs::File>,
     hash: Sha256,
 }
 impl Artifact {
@@ -55,19 +59,22 @@ impl Artifact {
             .await
             .map_err(io)?;
         Ok(Self {
-            file,
+            file: tokio::io::BufWriter::with_capacity(EXPORT_BUFFER, file),
             hash: Sha256::new(),
         })
     }
     async fn line<T: Serialize>(&mut self, value: &T) -> Result<()> {
         let mut bytes = serde_json::to_vec(value)?;
         bytes.push(b'\n');
-        self.hash.update(&bytes);
-        self.file.write_all(&bytes).await.map_err(io)
+        self.bytes(&bytes).await
+    }
+    async fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.hash.update(bytes);
+        self.file.write_all(bytes).await.map_err(io)
     }
     async fn finish(mut self) -> Result<ChunkDigest> {
         self.file.flush().await.map_err(io)?;
-        self.file.sync_all().await.map_err(io)?;
+        self.file.get_ref().sync_all().await.map_err(io)?;
         Ok(format!("{:x}", self.hash.finalize()).parse()?)
     }
 }
@@ -196,26 +203,40 @@ impl TransferEngine {
                 tables: tables.clone(),
             })
             .await?;
+        let fetch = format!("FETCH FORWARD {EXPORT_BATCH} FROM sct_export_cursor");
         for table in tables {
+            // Recovery checks only this checkpoint's own pins and releases every
+            // checkpoint. Exporting the others' too, which outlive their release,
+            // made each export larger than the last.
+            let own_pins = table == "checkpoint_objects";
             let query = format!(
-                "DECLARE sct_export_cursor NO SCROLL CURSOR FOR SELECT to_jsonb(t) AS row FROM {}.{} t",
+                "DECLARE sct_export_cursor NO SCROLL CURSOR FOR SELECT to_jsonb(t)::text AS row FROM {}.{} t{}",
                 identifier(&schema)?,
-                identifier(&table)?
-            );
-            sqlx::query(&query).execute(&mut *snapshot).await?;
-            loop {
-                let rows = sqlx::query("FETCH FORWARD 128 FROM sct_export_cursor")
-                    .fetch_all(&mut *snapshot)
-                    .await?;
-                let done = rows.len() < 128;
-                for row in rows {
-                    catalog
-                        .line(&CatalogRecord {
-                            table: table.clone(),
-                            row: row.get("row"),
-                        })
-                        .await?;
+                identifier(&table)?,
+                if own_pins {
+                    " WHERE t.checkpoint_id=$1"
+                } else {
+                    ""
                 }
+            );
+            let mut declare = sqlx::query(&query);
+            if own_pins {
+                declare = declare.bind(checkpoint);
+            }
+            declare.execute(&mut *snapshot).await?;
+            // PostgreSQL already renders each row as one line of JSON, so copy it
+            // into the CatalogRecord instead of parsing and serializing it again.
+            let prefix = format!("{{\"table\":{},\"row\":", serde_json::to_string(&table)?);
+            loop {
+                let rows = sqlx::query(&fetch).fetch_all(&mut *snapshot).await?;
+                let done = rows.len() < EXPORT_BATCH;
+                let mut lines = Vec::new();
+                for row in rows {
+                    lines.extend_from_slice(prefix.as_bytes());
+                    lines.extend_from_slice(row.get::<&str, _>("row").as_bytes());
+                    lines.extend_from_slice(b"}\n");
+                }
+                catalog.bytes(&lines).await?;
                 if done {
                     break;
                 }
@@ -226,12 +247,18 @@ impl TransferEngine {
         }
         let catalog_digest = catalog.finish().await?;
         let mut inventory = Artifact::create(&destination.join("inventory.jsonl")).await?;
-        let mut after = 0i64;
+        // Read the inventory to the end in one plan. Paging it by sequence probed
+        // the pin index once per object, which is slow when it is not cached.
+        sqlx::query("SET LOCAL cursor_tuple_fraction = 1")
+            .execute(&mut *snapshot)
+            .await?;
+        sqlx::query("DECLARE sct_inventory_cursor NO SCROLL CURSOR FOR SELECT c.root_id,c.backend_id,c.digest,c.generation,c.bytes FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 ORDER BY c.created_sequence").bind(checkpoint).execute(&mut *snapshot).await?;
+        // Its own name: the cached statement for a FETCH keeps its columns.
+        let fetch = format!("FETCH FORWARD {EXPORT_BATCH} FROM sct_inventory_cursor");
         loop {
-            let rows=sqlx::query("SELECT c.* FROM checkpoint_objects p JOIN object_copies c ON c.generation=p.generation WHERE p.checkpoint_id=$1 AND c.created_sequence>$2 ORDER BY c.created_sequence LIMIT 128").bind(checkpoint).bind(after).fetch_all(&mut *snapshot).await?;
-            let done = rows.len() < 128;
+            let rows = sqlx::query(&fetch).fetch_all(&mut *snapshot).await?;
+            let done = rows.len() < EXPORT_BATCH;
             for row in rows {
-                after = row.get("created_sequence");
                 inventory
                     .line(&CheckpointObject {
                         root_id: row.get::<String, _>("root_id").parse()?,
