@@ -378,3 +378,100 @@ async fn checkpoint_export_failure_retains_pins_and_releases_service_barrier() {
     assert!(w.checkpoint_descriptor(&a, &checkpoint.id).await.is_err());
     tokio::fs::remove_file(directory).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn checkpoint_export_omits_other_checkpoints_pins() {
+    use sct_core::checkpoint_export::CatalogRecord;
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/own-pins", 4000).await;
+    let directory =
+        std::env::temp_dir().join(format!("sct-checkpoint-pins-{}", uuid::Uuid::new_v4()));
+    let engine = TransferEngine::new(
+        w.clone(),
+        BTreeMap::from([(
+            "one".into(),
+            Arc::new(MemoryStore::default()) as Arc<dyn ObjectStore>,
+        )]),
+        2,
+        3600,
+    )
+    .unwrap()
+    .with_checkpoint_directory(directory.clone());
+    let upload = ready_bytes(&engine, &w, &a, &r.id, "quote\"d", b"bytes")
+        .await
+        .unwrap();
+    engine.commit_upload(&a, &r.id, &upload).await.unwrap();
+    engine.tick().await.unwrap();
+    // The first checkpoint is released and the second stays exported; the pin
+    // rows of both survive in the catalog.
+    let mut last = None;
+    for key in ["first", "second", "third"] {
+        let checkpoint = w
+            .create_checkpoint(
+                &a,
+                &CreateCheckpointRequest {
+                    idempotency_key: key.parse().unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            engine.tick().await.unwrap();
+            if w.checkpoint(&a, &checkpoint.id).await.unwrap().state == CheckpointState::Exported {
+                break;
+            }
+        }
+        let exported = w.checkpoint(&a, &checkpoint.id).await.unwrap();
+        assert_eq!(exported.state, CheckpointState::Exported);
+        if key == "first" {
+            w.release_checkpoint(
+                &a,
+                &checkpoint.id,
+                &ReleaseCheckpointRequest {
+                    expected_revision: exported.revision,
+                    acknowledge_release: true,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        last = Some(checkpoint.id);
+    }
+    let last = last.unwrap();
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT checkpoint_id) FROM checkpoint_objects")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(stored, 3);
+    let artifact = directory.join(last.as_str());
+    let catalog = tokio::fs::read_to_string(artifact.join("catalog.jsonl"))
+        .await
+        .unwrap();
+    let records: Vec<CatalogRecord> = catalog
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let pins: Vec<_> = records
+        .iter()
+        .filter(|record| record.table == "checkpoint_objects")
+        .collect();
+    let inventory = tokio::fs::read_to_string(artifact.join("inventory.jsonl"))
+        .await
+        .unwrap();
+    assert!(!pins.is_empty());
+    assert_eq!(pins.len(), inventory.lines().count());
+    assert!(
+        pins.iter()
+            .all(|record| record.row["checkpoint_id"] == last.as_str())
+    );
+    // Rows are copied verbatim from PostgreSQL; escaping must survive.
+    assert!(
+        records
+            .iter()
+            .any(|record| record.table == "entries" && record.row["name"] == "quote\"d")
+    );
+    tokio::fs::remove_dir_all(directory).await.unwrap();
+}

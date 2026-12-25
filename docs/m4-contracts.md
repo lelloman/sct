@@ -345,7 +345,9 @@ The exporter establishes a PostgreSQL repeatable-read snapshot while the catalog
 capture barrier is active. It then releases that barrier and streams bounded
 catalog batches without holding the writer-lease row lock. The JSONL catalog
 header identifies its format, schema migration version/checksum, checkpoint and
-watermark; subsequent records bind table names to complete catalog rows. Runtime
+watermark; subsequent records bind table names to complete catalog rows. Of the
+checkpoint pins, only the exported checkpoint's own are included: recovery checks
+no others and releases every checkpoint. Runtime
 ownership is included for explicit reinitialization during isolated recovery.
 The deterministic inventory lists exact physical generations in catalog sequence
 order. Both files have SHA-256 digests in the versioned descriptor.
