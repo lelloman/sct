@@ -1503,6 +1503,23 @@ async fn plan_bytes(
     }
     Ok(upload)
 }
+async fn pinned_generations(db: &PgPool, checkpoint: &OperationId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT generation FROM checkpoint_objects WHERE checkpoint_id=$1 ORDER BY generation",
+    )
+    .bind(checkpoint.as_str())
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+async fn copies_in(db: &PgPool, generations: &[String], state: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM object_copies WHERE generation=ANY($1) AND state=$2")
+        .bind(generations)
+        .bind(state)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
 async fn ready_bytes(
     engine: &sct_core::transfer_io::TransferEngine,
     writer: &Writer,
