@@ -217,8 +217,7 @@ onMounted(() => void run(() => load()));
             <td>
               <a :href="`#/roots/${segment(root.id)}`">{{
                 root.display_name
-              }}</a
-              ><br /><span class="mono">{{ root.id }}</span>
+              }}</a><br /><span class="mono">{{ root.id }}</span>
             </td>
             <td>{{ root.owner_id }}</td>
             <td>{{ root.state }}</td>

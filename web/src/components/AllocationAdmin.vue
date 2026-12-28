@@ -94,12 +94,14 @@ onMounted(() => void run(() => load()));
         <tbody>
           <tr v-for="allocation in allocations" :key="allocation.id">
             <td>
-              <span class="mono">{{ allocation.pool_id }}</span
-              ><br /><span class="mono">{{
-                allocation.owner.kind === "root"
-                  ? allocation.owner.root_id
-                  : "Server staging"
-              }}</span>
+              <span class="mono">{{ allocation.pool_id }}</span><br /><span
+                class="mono"
+                >{{
+                  allocation.owner.kind === "root"
+                    ? allocation.owner.root_id
+                    : "Server staging"
+                }}</span
+              >
             </td>
             <td>{{ bytes(allocation.capacity_bytes) }}</td>
             <td>{{ bytes(allocation.reserved_bytes) }}</td>
