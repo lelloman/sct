@@ -3495,6 +3495,17 @@
             }
           ]
         },
+        "percent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScanPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The share of objects an integrity scan checks; null for other kinds."
+        },
         "processed": {
           "$ref": "#/$defs/ByteCount"
         },
@@ -4924,6 +4935,12 @@
       ],
       "type": "object"
     },
+    "ScanPercent": {
+      "format": "uint64",
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+    },
     "SessionInspection": {
       "additionalProperties": false,
       "properties": {
@@ -5050,6 +5067,17 @@
         },
         "kind": {
           "$ref": "#/$defs/MaintenanceKind"
+        },
+        "percent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScanPercent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Integrity scans only: the share of the root's objects to check,\ncontinuing where the root's previous scan stopped. Absent means all."
         },
         "root_id": {
           "$ref": "#/$defs/RootId"

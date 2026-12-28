@@ -12,6 +12,9 @@ use crate::{
 use sct_protocol::*;
 use sqlx::{Row, postgres::PgRow};
 
+/// Consecutive attempts at a batch before its job fails.
+pub(crate) const MAX_ATTEMPTS: i32 = 5;
+
 /// Opaque worker ownership; never sent over HTTP. Executors must do bounded work
 /// and fence every catalog mutation before persisting physical I/O decisions.
 pub struct MaintenanceClaim {
@@ -19,6 +22,9 @@ pub struct MaintenanceClaim {
     pub(crate) fence: OperationFence,
     pub(crate) worker_epoch: i64,
     pub(crate) kind: MaintenanceKind,
+    pub(crate) percent: Option<ScanPercent>,
+    /// Consecutive failed attempts before this one.
+    pub(crate) attempts: i32,
     pub(crate) cursor: serde_json::Value,
 }
 impl MaintenanceClaim {
@@ -43,12 +49,30 @@ pub trait MaintenanceExecutor: Send + Sync {
         claim: &MaintenanceClaim,
     ) -> impl std::future::Future<Output = Result<MaintenanceProgress>> + Send;
 }
+/// The share of objects a scan checks. Jobs queued without one check them all.
+fn percent(row: &PgRow, kind: &MaintenanceKind) -> Result<Option<ScanPercent>> {
+    if *kind != MaintenanceKind::IntegrityScan {
+        return Ok(None);
+    }
+    let requested: Option<ScanPercent> = serde_json::from_value(
+        row.get::<serde_json::Value, _>("request")
+            .get("percent")
+            .cloned()
+            .unwrap_or_default(),
+    )?;
+    Ok(Some(match requested {
+        Some(percent) => percent,
+        None => 100.try_into()?,
+    }))
+}
 fn inspect(row: &PgRow) -> Result<MaintenanceJob> {
+    let kind: MaintenanceKind = serde_json::from_value(json(&row.get::<String, _>("kind"))?)?;
     Ok(MaintenanceJob {
         id: row.get::<String, _>("id").parse()?,
         revision: row.get::<String, _>("revision").parse()?,
         root_id: row.get::<String, _>("root_id").parse()?,
-        kind: serde_json::from_value(json(&row.get::<String, _>("kind"))?)?,
+        percent: percent(row, &kind)?,
+        kind,
         state: serde_json::from_value(json(&row.get::<String, _>("state"))?)?,
         processed: (row.get::<i64, _>("processed") as u64).try_into()?,
         attempts: row.get::<i32, _>("attempts") as u32,
@@ -94,6 +118,10 @@ impl Writer {
             request.kind != MaintenanceKind::RetentionExpiry,
             ErrorCode::InvalidRequest,
         )?;
+        require(
+            request.percent.is_none() || request.kind == MaintenanceKind::IntegrityScan,
+            ErrorCode::InvalidRequest,
+        )?;
         let mut tx = self.transaction().await?;
         auth::admin(&mut tx, actor).await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roots WHERE id=$1)")
@@ -104,8 +132,9 @@ impl Writer {
         let job = id();
         let inserted=sqlx::query("INSERT INTO maintenance_jobs(id,root_id,principal_id,run_principal_id,credential_id,key,request,kind,revision) VALUES($1,$2,$3,$3,$4,$5,$6,$7,$8) ON CONFLICT(principal_id,key) DO NOTHING").bind(&job).bind(request.root_id.as_str()).bind(actor.principal_id()).bind(&actor.credential).bind(request.idempotency_key.as_str()).bind(json(request)?).bind(json(&request.kind)?.as_str().unwrap()).bind(id()).execute(&mut *tx).await?.rows_affected();
         let row=sqlx::query("SELECT *, (extract(epoch FROM next_attempt_at)*1000)::bigint AS next_ms FROM maintenance_jobs WHERE principal_id=$1 AND key=$2").bind(actor.principal_id()).bind(request.idempotency_key.as_str()).fetch_one(&mut *tx).await?;
+        // Parsed, so a request stored before `percent` existed still matches.
         require(
-            row.get::<serde_json::Value, _>("request") == json(request)?,
+            serde_json::from_value::<StartMaintenanceRequest>(row.get("request"))? == *request,
             ErrorCode::IdempotencyConflict,
         )?;
         if inserted == 1 {
@@ -128,7 +157,7 @@ impl Writer {
                 actor,
                 Some(request.root_id.as_str()),
                 "maintenance.queued",
-                serde_json::json!({"job_id":job,"kind":request.kind}),
+                serde_json::json!({"job_id":job,"kind":request.kind,"percent":request.percent}),
             )
             .await?;
         }
@@ -264,6 +293,7 @@ impl Writer {
         let epoch:i64=sqlx::query_scalar("INSERT INTO operations(id,root_id,principal_id,kind,state,server_epoch,worker_expires_at) VALUES($1,$2,$3,$4,'active',$5,clock_timestamp()+interval '30 seconds') ON CONFLICT(id) DO UPDATE SET epoch=operations.epoch+1,server_epoch=EXCLUDED.server_epoch,state='active',worker_expires_at=EXCLUDED.worker_expires_at RETURNING epoch").bind(&operation).bind(&root).bind(principal(&actor)).bind(if kind==MaintenanceKind::MirrorRepair{"repair"}else{"reclamation"}).bind(self.epoch).fetch_one(&mut *tx).await?;
         let worker_epoch:i64=sqlx::query_scalar("UPDATE maintenance_jobs SET operation_id=$2,state='running',worker_epoch=worker_epoch+1,server_epoch=$3,worker_expires_at=clock_timestamp()+interval '30 seconds',revision=$4 WHERE id=$1 RETURNING worker_epoch").bind(job.as_str()).bind(&operation).bind(self.epoch).bind(id()).fetch_one(&mut *tx).await?;
         let cursor = row.get("cursor");
+        let percent = percent(&row, &kind)?;
         tx.commit().await?;
         Ok(Some(MaintenanceClaim {
             job: job.as_str().into(),
@@ -274,6 +304,8 @@ impl Writer {
             },
             worker_epoch,
             kind,
+            percent,
+            attempts: row.get("attempts"),
             cursor,
         }))
     }
@@ -323,7 +355,7 @@ impl Writer {
                         | ErrorCode::RevisionConflict
                 ) || (claim.kind == MaintenanceKind::RetentionExpiry
                     && error.0 == ErrorCode::RootBusy);
-                let state = if retry && attempts < 5 {
+                let state = if retry && attempts < MAX_ATTEMPTS {
                     "retry_wait"
                 } else if retry {
                     "failed"

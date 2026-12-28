@@ -26,6 +26,7 @@ pub struct TransferEngine {
     pub(crate) archive: Option<Arc<crate::archive_export::ArchiveRuntime>>,
     pub(crate) checkpoint_directory: Option<std::path::PathBuf>,
     pub(crate) checkpoint_export: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) scan_read_timeout: std::time::Duration,
 }
 impl TransferEngine {
     pub fn new(writer: Writer, stores: Stores, workers: u16, expiry_seconds: u32) -> Result<Self> {
@@ -43,7 +44,16 @@ impl TransferEngine {
             archive: None,
             checkpoint_directory: None,
             checkpoint_export: Arc::new(tokio::sync::Mutex::new(())),
+            // Five attempts and their backoff span about two minutes: storage
+            // that has just woken was seen answering slowly for over 90 seconds.
+            scan_read_timeout: std::time::Duration::from_secs(20),
         })
+    }
+    /// How long an integrity scan waits for one object. A batch may read two
+    /// copies after 15 seconds of work and must end within 120.
+    pub fn with_scan_read_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.scan_read_timeout = timeout;
+        self
     }
     pub fn writer(&self) -> &Writer {
         &self.writer

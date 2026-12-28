@@ -282,6 +282,7 @@ async fn standalone_sdk_manages_accounts_capacity_grants_jobs_and_verified_check
             idempotency_key: "sdk-scan".parse().unwrap(),
             kind: MaintenanceKind::IntegrityScan,
             root_id: root.id.clone(),
+            percent: None,
         })
         .await
         .unwrap();

@@ -4,7 +4,7 @@ use crate::{
     content_catalog::{self, lock_content_root},
     error::{Error, Result, id, require},
     lease::Writer,
-    maintenance::{MaintenanceClaim, MaintenanceExecutor, MaintenanceProgress},
+    maintenance::{MAX_ATTEMPTS, MaintenanceClaim, MaintenanceExecutor, MaintenanceProgress},
     operations::check_fence,
     paging,
     payload::{ObjectKey, verified},
@@ -131,14 +131,14 @@ impl TransferEngine {
         &self,
         claim: &MaintenanceClaim,
     ) -> Result<MaintenanceProgress> {
-        let (rows, scan, backends) = {
+        let (rows, wanted, left, after, scan, backends) = {
             let mut tx = self.writer.transaction().await?;
             lock_content_root(&mut tx, &claim.fence.root).await?;
             check_fence(&mut tx, &claim.fence, self.writer.epoch).await?;
             if !crate::graph_work::advance(&mut tx, &claim.fence).await? {
                 tx.commit().await?;
                 return Ok(MaintenanceProgress {
-                    cursor: serde_json::json!({}),
+                    cursor: claim.cursor.clone(),
                     processed: 0,
                     complete: false,
                 });
@@ -148,16 +148,48 @@ impl TransferEngine {
                     .bind(&claim.fence.root)
                     .fetch_one(&mut *tx)
                     .await?;
-            let after = if claim.cursor.get("scan").and_then(|v| v.as_str()) == Some(&scan) {
-                claim
-                    .cursor
-                    .get("after")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-            } else {
-                ""
+            // The job's own position, else the one the root's newest other scan
+            // reached: digests are uniformly distributed, so continuing in digest
+            // order samples as well as a random pick and covers every object in turn.
+            let mut after: String = match claim.cursor.get("after").and_then(|v| v.as_str()) {
+                Some(after) => after.into(),
+                None => sqlx::query_scalar("SELECT cursor->>'after' FROM maintenance_jobs WHERE root_id=$1 AND kind='integrity_scan' AND id<>$2 AND cursor->>'after' IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 1").bind(&claim.fence.root).bind(&claim.job).fetch_optional(&mut *tx).await?.unwrap_or_default(),
             };
-            let rows=sqlx::query("SELECT o.* FROM graph_marks m JOIN content_objects o ON o.root_id=m.root_id AND o.digest=m.digest WHERE m.root_id=$1 AND m.scan_id=$2 AND m.digest>$3 ORDER BY m.digest LIMIT 16").bind(&claim.fence.root).bind(&scan).bind(after).fetch_all(&mut *tx).await?;
+            let same_scan = claim.cursor.get("scan").and_then(|v| v.as_str()) == Some(&scan);
+            let left = match claim.cursor.get("left").and_then(|v| v.as_u64()) {
+                Some(left) if same_scan => left,
+                _ => {
+                    let total: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM graph_marks WHERE root_id=$1 AND scan_id=$2",
+                    )
+                    .bind(&claim.fence.root)
+                    .bind(&scan)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let percent = claim.percent.as_ref().map_or(100, |p| p.get());
+                    (total as u64 * percent).div_ceil(100)
+                }
+            };
+            let wanted = left.min(16);
+            let page = "SELECT o.* FROM graph_marks m JOIN content_objects o ON o.root_id=m.root_id AND o.digest=m.digest WHERE m.root_id=$1 AND m.scan_id=$2 AND m.digest>$3 ORDER BY m.digest LIMIT $4";
+            let mut rows = sqlx::query(page)
+                .bind(&claim.fence.root)
+                .bind(&scan)
+                .bind(&after)
+                .bind(wanted as i64)
+                .fetch_all(&mut *tx)
+                .await?;
+            if rows.is_empty() && !after.is_empty() {
+                // The position was the last object: continue from the first.
+                after.clear();
+                rows = sqlx::query(page)
+                    .bind(&claim.fence.root)
+                    .bind(&scan)
+                    .bind(&after)
+                    .bind(wanted as i64)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            }
             let backends: Vec<String> = sqlx::query_scalar(
                 "SELECT backend_id FROM root_backends WHERE root_id=$1 ORDER BY backend_id",
             )
@@ -165,12 +197,12 @@ impl TransferEngine {
             .fetch_all(&mut *tx)
             .await?;
             tx.commit().await?;
-            (rows, scan, backends)
+            (rows, wanted, left, after, scan, backends)
         };
         let started = std::time::Instant::now();
         let mut processed = 0u64;
-        let mut last = String::new();
-        for row in &rows {
+        let mut last = after;
+        'objects: for row in &rows {
             let digest: String = row.get("digest");
             let catalog_valid = {
                 let mut tx = self.writer.transaction().await?;
@@ -242,9 +274,16 @@ impl TransferEngine {
                         .await
                         .map(|_| ())
                 };
-                let result = tokio::time::timeout(std::time::Duration::from_secs(10), read)
-                    .await
-                    .unwrap_or(Err(Error(ErrorCode::DestinationUnavailable)));
+                let result = match tokio::time::timeout(self.scan_read_timeout, read).await {
+                    Ok(result) => result,
+                    // Slow is not inaccessible yet: keep what was checked and
+                    // let the job's backoff retry this object first.
+                    Err(_) if processed > 0 => break 'objects,
+                    Err(_) if claim.attempts + 1 < MAX_ATTEMPTS => {
+                        return Err(Error(ErrorCode::DestinationUnavailable));
+                    }
+                    Err(_) => Err(Error(ErrorCode::DestinationUnavailable)),
+                };
                 let kind = match result {
                     Ok(()) => None,
                     Err(Error(ErrorCode::NotFound)) => Some(IntegrityFindingKind::Missing),
@@ -262,10 +301,15 @@ impl TransferEngine {
                 break;
             }
         }
+        // A short page ends at the last object; the next one starts from the first.
+        if processed == rows.len() as u64 && processed < wanted {
+            last.clear();
+        }
+        let left = left - processed;
         Ok(MaintenanceProgress {
-            cursor: serde_json::json!({"scan":scan,"after":last}),
+            cursor: serde_json::json!({"scan":scan,"after":last,"left":left}),
             processed,
-            complete: rows.len() < 16 && processed == rows.len() as u64,
+            complete: left == 0,
         })
     }
 }

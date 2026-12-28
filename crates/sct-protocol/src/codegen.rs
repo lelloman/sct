@@ -90,6 +90,7 @@ fn register_types(
         ResizeAllocationRequest,
         MinuteOfDay,
         WindowMinutes,
+        ScanPercent,
         WakeWindow,
         WakeSchedule,
         UpdateWakeScheduleRequest,

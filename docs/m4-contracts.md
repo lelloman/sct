@@ -262,9 +262,21 @@ catalog objects per batch. A batch buffers one physical object at a time, verifi
 SHA-256 and length for each configured replica, and compares canonical metadata
 with catalog kind, height, length and ordered edges. Missing catalog copies and
 missing provider objects are reported separately from corrupt bytes, inaccessible
-providers and inconsistent catalog metadata. Reads have a ten-second budget;
+providers and inconsistent catalog metadata. Reads have a twenty-second budget;
 batches yield after fifteen seconds between objects, preserving their cursor.
-A timeout is an accessibility finding, never evidence of corruption.
+A timed-out read is retried first, with the job's backoff, and becomes an
+accessibility finding on the fifth consecutive attempt. It is never evidence of
+corruption. Other read errors are reported at once.
+
+`percent` (an integer from 1 to 100) limits a scan to that share of the root's
+objects, rounded up; omitting it checks them all. A scan starts where the root's
+newest other scan stopped, in digest order, and wraps around at the end. Digests
+are uniformly distributed, so each share is as good as a random sample, and
+repeated scans check every object in turn: 1% a day covers a root in 100 days.
+Objects added behind that position are checked on the next lap. The position is
+the scan jobs' own durable cursor, so an interrupted scan counts too. The catalog
+graph is still traversed in full, without reading storage. Other job kinds reject
+`percent`; `MaintenanceJob.percent` is null for them.
 
 Progress survives writer replacement. If graph generation changes, traversal is
 rebuilt conservatively. Findings are idempotent per job/object/generation/type;

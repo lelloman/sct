@@ -27,6 +27,7 @@ export async function operationsWorkflow(
     .click();
   await expect(page.getByRole("table")).toContainText("committed");
   await page.getByRole("button", { name: "Integrity", exact: true }).click();
+  await page.getByLabel("Percent of objects to check").fill("50");
   await page.getByLabel("I acknowledge this maintenance operation").check();
   await page
     .getByRole("button", { name: "Start maintenance", exact: true })
@@ -44,6 +45,7 @@ export async function operationsWorkflow(
       { timeout: 30000 },
     )
     .toContain("completed");
+  await expect(page.getByRole("table")).toContainText("Integrity scan (50%)");
   await page
     .getByRole("button", { name: "Inspect findings", exact: true })
     .click();
