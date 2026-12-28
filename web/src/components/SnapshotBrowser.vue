@@ -227,8 +227,7 @@ onMounted(
                     run(() => snapshotListing(child(snapshotPath, entry.name)))
                   "
                 >
-                  {{ entry.name }}</button
-                ><span v-else>{{ entry.name }}</span>
+                  {{ entry.name }}</button><span v-else>{{ entry.name }}</span>
               </td>
               <td>{{ entry.kind }}</td>
               <td>{{ bytes(entry.length) }}</td>
@@ -282,8 +281,7 @@ onMounted(
                   :disabled="busy"
                   @click="openDirectory(entry)"
                 >
-                  {{ entry.name }}</button
-                ><span v-else>{{ entry.name }}</span>
+                  {{ entry.name }}</button><span v-else>{{ entry.name }}</span>
               </td>
               <td>{{ entry.kind }}</td>
               <td>{{ entry.hidden ? "Hidden" : "Visible" }}</td>

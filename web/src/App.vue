@@ -127,8 +127,7 @@ onUnmounted(() => {
       ><img src="/brand.svg" alt="" width="36" height="36" />ScT</a
     >
     <div v-if="account" class="identity">
-      <span>{{ account.principal_id }}</span
-      ><span class="badge">{{
+      <span>{{ account.principal_id }}</span><span class="badge">{{
         account.administrator ? "Administrator" : "Account"
       }}</span
       ><button class="quiet" :disabled="busy" @click="signOut">Sign out</button>

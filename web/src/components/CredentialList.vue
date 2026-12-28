@@ -87,8 +87,8 @@ onMounted(() => void run(() => load()));
     </button>
     <div v-if="revokeId" class="notice" role="alert">
       <p>
-        Revoke credential <span class="mono">{{ revokeId }}</span
-        >? Programs or sessions using it will lose access immediately.
+        Revoke credential <span class="mono">{{ revokeId }}</span>? Programs or
+        sessions using it will lose access immediately.
       </p>
       <div class="actions">
         <button class="danger" :disabled="busy" @click="revoke">
