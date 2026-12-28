@@ -22,6 +22,7 @@ async fn start(w: &Writer, a: &Actor, root: &RootId, key: &str) -> MaintenanceJo
             idempotency_key: key.parse().unwrap(),
             kind: MaintenanceKind::IntegrityScan,
             root_id: root.clone(),
+            percent: None,
         },
     )
     .await
@@ -175,4 +176,106 @@ async fn integrity_cursor_survives_writer_replacement_and_bounds_pages() {
         .unwrap();
     assert_eq!(complete.processed.get(), objects as u64);
     assert!(kinds(&replacement, &a, &r.id, &job.id).await.is_empty());
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn integrity_percent_checks_a_different_stable_sample_per_job() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/scan-sample", 4000).await;
+    sqlx::query("UPDATE pools SET capacity=200000")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE allocations SET capacity=90000")
+        .execute(&db)
+        .await
+        .unwrap();
+    let memory = Arc::new(MemoryStore::default());
+    let stores = BTreeMap::from([("one".into(), memory.clone() as Arc<dyn ObjectStore>)]);
+    let engine = TransferEngine::new(w.clone(), stores, 2, 3600).unwrap();
+    for n in 0..20 {
+        w.renew().await.unwrap();
+        let name = format!("file-{n}");
+        let upload = ready_bytes(&engine, &w, &a, &r.id, &name, name.as_bytes())
+            .await
+            .unwrap();
+        engine.commit_upload(&a, &r.id, &upload).await.unwrap();
+        engine.tick().await.unwrap();
+    }
+    let objects: i64 = sqlx::query_scalar("SELECT count(*) FROM content_objects WHERE root_id=$1")
+        .bind(r.id.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    // Offline storage leaves one finding per object checked.
+    memory.fault(Fault::Offline).await;
+    let mut samples = Vec::new();
+    for (key, percent) in [("all", 100), ("half", 50), ("other-half", 50)] {
+        w.renew().await.unwrap();
+        let request = StartMaintenanceRequest {
+            idempotency_key: key.parse().unwrap(),
+            kind: MaintenanceKind::IntegrityScan,
+            root_id: r.id.clone(),
+            percent: Some(percent.try_into().unwrap()),
+        };
+        let job = w.start_maintenance(&a, &request).await.unwrap();
+        assert_eq!(job.percent, request.percent);
+        // A batch whose progress is lost draws the same sample again.
+        let claim = w.claim_maintenance(&job.id).await.unwrap().unwrap();
+        engine.advance(&claim).await.unwrap();
+        let progress = engine.advance(&claim).await.unwrap();
+        w.finish_maintenance_batch(&claim, Ok(progress))
+            .await
+            .unwrap();
+        let done = finish(&w, &engine, &a, &job.id).await;
+        let checked: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT digest FROM integrity_findings WHERE job_id=$1 ORDER BY digest",
+        )
+        .bind(job.id.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(done.processed.get(), checked.len() as u64);
+        samples.push(checked);
+    }
+    assert_eq!(samples[0].len() as i64, objects);
+    for half in &samples[1..] {
+        assert!(!half.is_empty() && half.len() < samples[0].len());
+    }
+    assert_ne!(samples[1], samples[2]);
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn integrity_percent_is_for_scans_and_defaults_to_everything() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/scan-percent", 4000).await;
+    let mut request = StartMaintenanceRequest {
+        idempotency_key: "old".parse().unwrap(),
+        kind: MaintenanceKind::IntegrityScan,
+        root_id: r.id.clone(),
+        percent: None,
+    };
+    let job = w.start_maintenance(&a, &request).await.unwrap();
+    assert_eq!(job.percent, Some(100.try_into().unwrap()));
+    // Jobs queued before `percent` existed replay and scan everything.
+    sqlx::query("UPDATE maintenance_jobs SET request=request-'percent' WHERE id=$1")
+        .bind(job.id.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(w.start_maintenance(&a, &request).await.unwrap(), job);
+    request.percent = Some(1.try_into().unwrap());
+    assert_eq!(
+        w.start_maintenance(&a, &request).await.unwrap_err().0,
+        ErrorCode::IdempotencyConflict
+    );
+    request.idempotency_key = "repair".parse().unwrap();
+    request.kind = MaintenanceKind::MirrorRepair;
+    assert_eq!(
+        w.start_maintenance(&a, &request).await.unwrap_err().0,
+        ErrorCode::InvalidRequest
+    );
+    for invalid in [0, 101] {
+        assert!(ScanPercent::try_from(invalid).is_err());
+    }
 }

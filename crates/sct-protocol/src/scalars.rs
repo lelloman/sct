@@ -243,6 +243,7 @@ integer!(RetentionDays, 0, 36_500, Default);
 // Wake window: start as minutes after 00:00 UTC, and length in minutes.
 integer!(MinuteOfDay, 0, 1_439);
 integer!(WindowMinutes, 1, 1_440);
+integer!(ScanPercent, 1, 100);
 impl RetentionDays {
     pub const MAX: Self = Self(36_500);
     pub fn max_value() -> Self {

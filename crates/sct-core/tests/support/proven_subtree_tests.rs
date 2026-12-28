@@ -372,6 +372,7 @@ async fn integrity_findings_unprove_subtrees_and_flagged_plans_prove_nothing() {
                 idempotency_key: "scan".parse().unwrap(),
                 kind: MaintenanceKind::IntegrityScan,
                 root_id: x.r.clone(),
+                percent: None,
             },
         )
         .await

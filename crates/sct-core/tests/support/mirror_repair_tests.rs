@@ -12,6 +12,7 @@ async fn job(w: &Writer, a: &Actor, root: &RootId, kind: MaintenanceKind) -> Mai
         &StartMaintenanceRequest {
             idempotency_key: uuid::Uuid::new_v4().simple().to_string().parse().unwrap(),
             root_id: root.clone(),
+            percent: None,
             kind,
         },
     )

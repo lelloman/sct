@@ -157,7 +157,10 @@ impl TransferEngine {
             } else {
                 ""
             };
-            let rows=sqlx::query("SELECT o.* FROM graph_marks m JOIN content_objects o ON o.root_id=m.root_id AND o.digest=m.digest WHERE m.root_id=$1 AND m.scan_id=$2 AND m.digest>$3 ORDER BY m.digest LIMIT 16").bind(&claim.fence.root).bind(&scan).bind(after).fetch_all(&mut *tx).await?;
+            // Hashing the job with the digest gives each job its own sample, and
+            // the same one when it resumes or its traversal is rebuilt.
+            let percent = claim.percent.as_ref().map_or(100, |p| p.get() as i64);
+            let rows=sqlx::query("SELECT o.* FROM graph_marks m JOIN content_objects o ON o.root_id=m.root_id AND o.digest=m.digest WHERE m.root_id=$1 AND m.scan_id=$2 AND m.digest>$3 AND ('x'||left(md5($4||m.digest),8))::bit(32)::bigint%100<$5 ORDER BY m.digest LIMIT 16").bind(&claim.fence.root).bind(&scan).bind(after).bind(&claim.job).bind(percent).fetch_all(&mut *tx).await?;
             let backends: Vec<String> = sqlx::query_scalar(
                 "SELECT backend_id FROM root_backends WHERE root_id=$1 ORDER BY backend_id",
             )

@@ -169,12 +169,17 @@ dto! {
         pub idempotency_key: IdempotencyKey,
         pub kind: MaintenanceKind,
         pub root_id: RootId,
+        /// Integrity scans only: the share of the root's objects to check, picked
+        /// anew for every job. Absent means all of them.
+        pub percent: Option<ScanPercent>,
     }
     pub struct MaintenanceJob {
         pub id: OperationId,
         pub revision: Revision,
         pub root_id: RootId,
         pub kind: MaintenanceKind,
+        /// The share of objects an integrity scan checks; null for other kinds.
+        pub percent: Option<ScanPercent>,
         pub state: MaintenanceState,
         pub processed: ByteCount,
         pub attempts: u32,

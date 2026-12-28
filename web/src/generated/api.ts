@@ -280,7 +280,11 @@ export type ListGrantsQuery = { root_id: RootId, limit: PageSize, cursor: Cursor
 
 export type ListRequest = { limit: PageSize, cursor: CursorToken | null, };
 
-export type MaintenanceJob = { id: OperationId, revision: Revision, root_id: RootId, kind: MaintenanceKind, state: MaintenanceState, processed: ByteCount, attempts: number, next_attempt_at_ms: TimestampMs | null, failure: ErrorCode | null, };
+export type MaintenanceJob = { id: OperationId, revision: Revision, root_id: RootId, kind: MaintenanceKind, 
+/**
+ * The share of objects an integrity scan checks; null for other kinds.
+ */
+percent: ScanPercent | null, state: MaintenanceState, processed: ByteCount, attempts: number, next_attempt_at_ms: TimestampMs | null, failure: ErrorCode | null, };
 
 export type MaintenanceKind = "integrity_scan" | "mirror_repair" | "retention_expiry";
 
@@ -410,6 +414,8 @@ export type RootState = "disabled" | "enabled" | "recovering";
 
 export type RootUsage = { root_id: RootId, logical_bytes: ByteCount, unique_retained_bytes: ByteCount, reclaimable_bytes: ByteCount, physical_copies: Array<DestinationUsage>, };
 
+export type ScanPercent = number;
+
 export type SessionInspection = { principal_id: PrincipalId, };
 
 export type SessionState = "open" | "ready" | "committed" | "aborted" | "expired";
@@ -422,7 +428,12 @@ export type SnapshotListQuery = { path: RootPath, limit: PageSize, cursor: Curso
 
 export type SnapshotPathQuery = { path: RootPath, };
 
-export type StartMaintenanceRequest = { idempotency_key: IdempotencyKey, kind: MaintenanceKind, root_id: RootId, };
+export type StartMaintenanceRequest = { idempotency_key: IdempotencyKey, kind: MaintenanceKind, root_id: RootId, 
+/**
+ * Integrity scans only: the share of the root's objects to check, picked
+ * anew for every job. Absent means all of them.
+ */
+percent: ScanPercent | null, };
 
 export type SubmitArchiveVerificationRequest = { request_id: RequestId, collection_id: ArchiveCollectionId, expected_revision: Revision, disc_id: ArchiveDiscId, index_sha256: ChunkDigest, bundle_sha256: ChunkDigest, payload_inventory_sha256: ChunkDigest, expected_objects: ByteCount, verified_objects: ByteCount, verified_bytes: ByteCount, metadata_verified: boolean, verifier_version: EntryName, };
 

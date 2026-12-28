@@ -3496,6 +3496,17 @@
               }
             ]
           },
+          "percent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanPercent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The share of objects an integrity scan checks; null for other kinds."
+          },
           "processed": {
             "$ref": "#/components/schemas/ByteCount"
           },
@@ -4925,6 +4936,12 @@
         ],
         "type": "object"
       },
+      "ScanPercent": {
+        "format": "uint64",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
       "SessionInspection": {
         "additionalProperties": false,
         "properties": {
@@ -5051,6 +5068,17 @@
           },
           "kind": {
             "$ref": "#/components/schemas/MaintenanceKind"
+          },
+          "percent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanPercent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Integrity scans only: the share of the root's objects to check, picked\nanew for every job. Absent means all of them."
           },
           "root_id": {
             "$ref": "#/components/schemas/RootId"

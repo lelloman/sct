@@ -19,6 +19,7 @@ const jobs = ref<MaintenanceJob[]>([]);
 const cursor = ref<CursorToken | null>(null);
 const root = ref(props.rootId ?? "");
 const kind = ref<MaintenanceKind>("integrity_scan");
+const percent = ref(100);
 const acknowledged = ref(false);
 const findingsRoot = ref(props.rootId ?? "");
 const findings = ref<IntegrityFinding[]>([]);
@@ -28,7 +29,7 @@ const busy = ref(false);
 const error = ref("");
 const message = ref("");
 let startKey = crypto.randomUUID();
-watch([root, kind], () => {
+watch([root, kind, percent], () => {
   acknowledged.value = false;
   startKey = crypto.randomUUID();
 });
@@ -62,7 +63,12 @@ async function start() {
         ? `/api/v1/admin/roots/${segment(root.value)}/repair`
         : "/api/v1/admin/maintenance",
       "POST",
-      { idempotency_key: startKey, kind: kind.value, root_id: root.value },
+      {
+        idempotency_key: startKey,
+        kind: kind.value,
+        root_id: root.value,
+        percent: kind.value === "integrity_scan" ? percent.value : null,
+      },
     );
     startKey = crypto.randomUUID();
     acknowledged.value = false;
@@ -114,12 +120,21 @@ onMounted(() => void run(() => load()));
             <option value="integrity_scan">Integrity scan</option>
             <option value="mirror_repair">Repair mirrored copies</option>
           </select></label
-        >
+        ><label v-if="kind === 'integrity_scan'"
+          >Percent of objects to check<input
+            v-model.number="percent"
+            type="number"
+            min="1"
+            max="100"
+            step="1"
+            required
+        /></label>
       </div>
       <p>
-        Integrity scans verify saved bytes. Mirror repair requires a verified
-        healthy alternate copy and may need staging capacity. Jobs run under
-        exclusive root ownership and may temporarily delay backups.
+        Integrity scans verify saved bytes. Below 100 percent, each scan checks
+        a different random sample. Mirror repair requires a verified healthy
+        alternate copy and may need staging capacity. Jobs run under exclusive
+        root ownership and may temporarily delay backups.
       </p>
       <label class="check"
         ><input v-model="acknowledged" type="checkbox" />I acknowledge this
@@ -146,7 +161,10 @@ onMounted(() => void run(() => load()));
         <tbody>
           <tr v-for="job in jobs" :key="job.id">
             <td class="mono">{{ job.id }}<br />{{ job.root_id }}</td>
-            <td>{{ kinds[job.kind] }}</td>
+            <td>
+              {{ kinds[job.kind]
+              }}<template v-if="job.percent"> ({{ job.percent }}%)</template>
+            </td>
             <td>{{ job.state }}</td>
             <td>{{ job.processed }}</td>
             <td>

@@ -24,6 +24,7 @@ fn request_job(root: &RootId, key: &str) -> StartMaintenanceRequest {
         idempotency_key: key.parse().unwrap(),
         kind: MaintenanceKind::IntegrityScan,
         root_id: root.clone(),
+        percent: None,
     }
 }
 fn done() -> Result<MaintenanceProgress> {
@@ -242,6 +243,7 @@ async fn system_retention_jobs_run_without_principal_dedupe_and_retry_busy_roots
                 idempotency_key: "manual-expiry".parse().unwrap(),
                 kind: MaintenanceKind::RetentionExpiry,
                 root_id: r.id.clone(),
+                percent: None,
             }
         )
         .await

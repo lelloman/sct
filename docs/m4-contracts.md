@@ -266,6 +266,16 @@ providers and inconsistent catalog metadata. Reads have a ten-second budget;
 batches yield after fifteen seconds between objects, preserving their cursor.
 A timeout is an accessibility finding, never evidence of corruption.
 
+`percent` (an integer from 1 to 100) limits a scan to a sample of the root's
+objects; omitting it checks them all. Each object is in the sample with that
+probability, chosen by hashing the job ID with the digest: every job draws a
+different sample, and a resumed job keeps its own. The sample size is therefore
+approximate, and a small percentage of a very small root can select nothing:
+`processed` says how many objects were checked. A sample that finds nothing makes
+widespread damage unlikely but says little about a single damaged object. The
+catalog graph is still traversed in full, without reading storage. Other job
+kinds reject `percent`; `MaintenanceJob.percent` is null for them.
+
 Progress survives writer replacement. If graph generation changes, traversal is
 rebuilt conservatively. Findings are idempotent per job/object/generation/type;
 a crash before progress commit may repeat reads but cannot duplicate findings.
