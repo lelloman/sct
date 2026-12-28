@@ -78,12 +78,10 @@ impl LocalStore {
                 .map_err(io)?;
             file.sync_all().map_err(io)?;
             std::fs::rename(&tombstone, &path).map_err(io)?;
-            for p in [&path.with_extension("pending")] {
-                match std::fs::remove_file(p) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io(e)),
-                }
+            match std::fs::remove_file(path.with_extension("pending")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
             }
             if let Some(parent) = path.parent().filter(|p| p.exists()) {
                 sync_directory(parent)?;
