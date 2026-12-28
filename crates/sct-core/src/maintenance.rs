@@ -12,6 +12,9 @@ use crate::{
 use sct_protocol::*;
 use sqlx::{Row, postgres::PgRow};
 
+/// Consecutive attempts at a batch before its job fails.
+pub(crate) const MAX_ATTEMPTS: i32 = 5;
+
 /// Opaque worker ownership; never sent over HTTP. Executors must do bounded work
 /// and fence every catalog mutation before persisting physical I/O decisions.
 pub struct MaintenanceClaim {
@@ -20,6 +23,8 @@ pub struct MaintenanceClaim {
     pub(crate) worker_epoch: i64,
     pub(crate) kind: MaintenanceKind,
     pub(crate) percent: Option<ScanPercent>,
+    /// Consecutive failed attempts before this one.
+    pub(crate) attempts: i32,
     pub(crate) cursor: serde_json::Value,
 }
 impl MaintenanceClaim {
@@ -300,6 +305,7 @@ impl Writer {
             worker_epoch,
             kind,
             percent,
+            attempts: row.get("attempts"),
             cursor,
         }))
     }
@@ -349,7 +355,7 @@ impl Writer {
                         | ErrorCode::RevisionConflict
                 ) || (claim.kind == MaintenanceKind::RetentionExpiry
                     && error.0 == ErrorCode::RootBusy);
-                let state = if retry && attempts < 5 {
+                let state = if retry && attempts < MAX_ATTEMPTS {
                     "retry_wait"
                 } else if retry {
                     "failed"

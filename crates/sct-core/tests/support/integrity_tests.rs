@@ -179,7 +179,7 @@ async fn integrity_cursor_survives_writer_replacement_and_bounds_pages() {
 }
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn integrity_percent_checks_a_different_stable_sample_per_job() {
+async fn integrity_percent_continues_where_the_last_scan_stopped() {
     let (w, a, db) = setup().await;
     let r = root(&w, &a, "/scan-sample", 4000).await;
     sqlx::query("UPDATE pools SET capacity=200000")
@@ -209,8 +209,10 @@ async fn integrity_percent_checks_a_different_stable_sample_per_job() {
         .unwrap();
     // Offline storage leaves one finding per object checked.
     memory.fault(Fault::Offline).await;
-    let mut samples = Vec::new();
-    for (key, percent) in [("all", 100), ("half", 50), ("other-half", 50)] {
+    let share = (objects as u64 * 30).div_ceil(100);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut previous = Vec::new();
+    for (key, percent) in [("1", 30), ("2", 30), ("3", 30), ("4", 30), ("all", 100)] {
         w.renew().await.unwrap();
         let request = StartMaintenanceRequest {
             idempotency_key: key.parse().unwrap(),
@@ -220,7 +222,7 @@ async fn integrity_percent_checks_a_different_stable_sample_per_job() {
         };
         let job = w.start_maintenance(&a, &request).await.unwrap();
         assert_eq!(job.percent, request.percent);
-        // A batch whose progress is lost draws the same sample again.
+        // A batch whose progress is lost checks the same objects again.
         let claim = w.claim_maintenance(&job.id).await.unwrap().unwrap();
         engine.advance(&claim).await.unwrap();
         let progress = engine.advance(&claim).await.unwrap();
@@ -236,13 +238,72 @@ async fn integrity_percent_checks_a_different_stable_sample_per_job() {
         .await
         .unwrap();
         assert_eq!(done.processed.get(), checked.len() as u64);
-        samples.push(checked);
+        if percent == 100 {
+            assert_eq!(checked.len() as i64, objects);
+            continue;
+        }
+        assert_eq!(checked.len() as u64, share);
+        assert!(checked.iter().all(|digest| !previous.contains(digest)));
+        seen.extend(checked.iter().cloned());
+        // Nothing repeats before every object had its turn.
+        let turns: u64 = key.parse().unwrap();
+        assert_eq!(seen.len() as u64, (share * turns).min(objects as u64));
+        previous = checked;
     }
-    assert_eq!(samples[0].len() as i64, objects);
-    for half in &samples[1..] {
-        assert!(!half.is_empty() && half.len() < samples[0].len());
+}
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn integrity_scan_retries_slow_reads_before_reporting_them() {
+    let (w, a, db) = setup().await;
+    let r = root(&w, &a, "/scan-slow", 4000).await;
+    let memory = Arc::new(MemoryStore::default());
+    let stores = BTreeMap::from([("one".into(), memory.clone() as Arc<dyn ObjectStore>)]);
+    let engine = TransferEngine::new(w.clone(), stores, 2, 3600)
+        .unwrap()
+        .with_scan_read_timeout(std::time::Duration::from_millis(500));
+    let upload = ready_bytes(&engine, &w, &a, &r.id, "file", b"abc")
+        .await
+        .unwrap();
+    engine.commit_upload(&a, &r.id, &upload).await.unwrap();
+    engine.tick().await.unwrap();
+    let slow = Fault::Delay(std::time::Duration::from_secs(60));
+    let retry_now = "UPDATE maintenance_jobs SET next_attempt_at=NULL WHERE id=$1";
+
+    memory.fault(slow.clone()).await;
+    let waking = start(&w, &a, &r.id, "waking").await;
+    for attempt in 1..5 {
+        w.run_maintenance(&engine).await.unwrap();
+        let status = w.maintenance_job(&a, &waking.id).await.unwrap();
+        assert_eq!(status.state, MaintenanceState::RetryWait);
+        assert_eq!((status.attempts, status.processed.get()), (attempt, 0));
+        sqlx::query(retry_now)
+            .bind(waking.id.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
     }
-    assert_ne!(samples[1], samples[2]);
+    memory.fault(Fault::None).await;
+    let done = finish(&w, &engine, &a, &waking.id).await;
+    assert!(done.processed.get() > 0);
+    assert!(kinds(&w, &a, &r.id, &waking.id).await.is_empty());
+
+    // Still slow on the last attempt: reported, and the scan moves on.
+    memory.fault(slow).await;
+    let stuck = start(&w, &a, &r.id, "stuck").await;
+    for _ in 0..5 {
+        w.run_maintenance(&engine).await.unwrap();
+        sqlx::query(retry_now)
+            .bind(stuck.id.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let status = w.maintenance_job(&a, &stuck.id).await.unwrap();
+    assert_eq!((status.attempts, status.processed.get()), (0, 1));
+    assert_eq!(
+        kinds(&w, &a, &r.id, &stuck.id).await,
+        [IntegrityFindingKind::Inaccessible]
+    );
 }
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]

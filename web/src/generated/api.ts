@@ -430,8 +430,8 @@ export type SnapshotPathQuery = { path: RootPath, };
 
 export type StartMaintenanceRequest = { idempotency_key: IdempotencyKey, kind: MaintenanceKind, root_id: RootId, 
 /**
- * Integrity scans only: the share of the root's objects to check, picked
- * anew for every job. Absent means all of them.
+ * Integrity scans only: the share of the root's objects to check,
+ * continuing where the root's previous scan stopped. Absent means all.
  */
 percent: ScanPercent | null, };
 

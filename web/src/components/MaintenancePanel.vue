@@ -131,10 +131,11 @@ onMounted(() => void run(() => load()));
         /></label>
       </div>
       <p>
-        Integrity scans verify saved bytes. Below 100 percent, each scan checks
-        a different random sample. Mirror repair requires a verified healthy
-        alternate copy and may need staging capacity. Jobs run under exclusive
-        root ownership and may temporarily delay backups.
+        Integrity scans verify saved bytes. Below 100 percent, each scan
+        continues where the previous one stopped, so repeated scans cover
+        everything. Mirror repair requires a verified healthy alternate copy and
+        may need staging capacity. Jobs run under exclusive root ownership and
+        may temporarily delay backups.
       </p>
       <label class="check"
         ><input v-model="acknowledged" type="checkbox" />I acknowledge this

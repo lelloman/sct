@@ -5078,7 +5078,7 @@
                 "type": "null"
               }
             ],
-            "description": "Integrity scans only: the share of the root's objects to check, picked\nanew for every job. Absent means all of them."
+            "description": "Integrity scans only: the share of the root's objects to check,\ncontinuing where the root's previous scan stopped. Absent means all."
           },
           "root_id": {
             "$ref": "#/components/schemas/RootId"
