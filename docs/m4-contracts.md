@@ -274,9 +274,13 @@ newest other scan stopped, in digest order, and wraps around at the end. Digests
 are uniformly distributed, so each share is as good as a random sample, and
 repeated scans check every object in turn: 1% a day covers a root in 100 days.
 Objects added behind that position are checked on the next lap. The position is
-the scan jobs' own durable cursor, so an interrupted scan counts too. The catalog
-graph is still traversed in full, without reading storage. Other job kinds reject
-`percent`; `MaintenanceJob.percent` is null for them.
+the scan jobs' own durable cursor, so an interrupted scan counts too. Other job
+kinds reject `percent`; `MaintenanceJob.percent` is null for them.
+
+A scan below 100% skips the graph traversal and takes the objects that have an
+available copy straight from the catalog. It still detects damaged, missing and
+inaccessible files, but only a full scan notices a reachable object for which the
+catalog records no copy at all.
 
 Progress survives writer replacement. If graph generation changes, traversal is
 rebuilt conservatively. Findings are idempotent per job/object/generation/type;

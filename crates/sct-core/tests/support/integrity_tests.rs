@@ -238,6 +238,12 @@ async fn integrity_percent_continues_where_the_last_scan_stopped() {
         .await
         .unwrap();
         assert_eq!(done.processed.get(), checked.len() as u64);
+        let walked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM graph_scans g JOIN maintenance_jobs m USING(root_id,operation_id) WHERE m.id=$1)")
+            .bind(job.id.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(walked, percent == 100);
         if percent == 100 {
             assert_eq!(checked.len() as i64, objects);
             continue;
@@ -249,6 +255,30 @@ async fn integrity_percent_continues_where_the_last_scan_stopped() {
         let turns: u64 = key.parse().unwrap();
         assert_eq!(seen.len() as u64, (share * turns).min(objects as u64));
         previous = checked;
+    }
+
+    // An object without a stored copy: only the full scan's walk misses it.
+    memory.fault(Fault::None).await;
+    sqlx::query("UPDATE object_copies SET state='deleted' WHERE generation=(SELECT min(generation) FROM object_copies WHERE root_id=$1 AND state='available')")
+        .bind(r.id.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+    for (key, percent, checked, found) in [
+        ("partial", 99, objects - 1, vec![]),
+        ("full", 100, objects, vec![IntegrityFindingKind::Missing]),
+    ] {
+        w.renew().await.unwrap();
+        let request = StartMaintenanceRequest {
+            idempotency_key: key.parse().unwrap(),
+            kind: MaintenanceKind::IntegrityScan,
+            root_id: r.id.clone(),
+            percent: Some(percent.try_into().unwrap()),
+        };
+        let job = w.start_maintenance(&a, &request).await.unwrap();
+        let done = finish(&w, &engine, &a, &job.id).await;
+        assert_eq!(done.processed.get() as i64, checked);
+        assert_eq!(kinds(&w, &a, &r.id, &job.id).await, found);
     }
 }
 #[tokio::test]

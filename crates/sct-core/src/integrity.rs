@@ -135,7 +135,11 @@ impl TransferEngine {
             let mut tx = self.writer.transaction().await?;
             lock_content_root(&mut tx, &claim.fence.root).await?;
             check_fence(&mut tx, &claim.fence, self.writer.epoch).await?;
-            if !crate::graph_work::advance(&mut tx, &claim.fence).await? {
+            let percent = claim.percent.as_ref().map_or(100, |p| p.get());
+            // Only a full scan walks the graph, which takes longer than checking a
+            // small share: it alone notices needed objects without a stored copy.
+            let walk = percent == 100;
+            if walk && !crate::graph_work::advance(&mut tx, &claim.fence).await? {
                 tx.commit().await?;
                 return Ok(MaintenanceProgress {
                     cursor: claim.cursor.clone(),
@@ -143,11 +147,28 @@ impl TransferEngine {
                     complete: false,
                 });
             }
-            let scan: String =
+            // The walk a full scan's cursor belongs to; empty for a partial scan.
+            let scan: String = if walk {
                 sqlx::query_scalar("SELECT scan_id FROM graph_scans WHERE root_id=$1")
                     .bind(&claim.fence.root)
                     .fetch_one(&mut *tx)
-                    .await?;
+                    .await?
+            } else {
+                String::new()
+            };
+            // $2 is the walk and $3 the position. Both sides of each join get the
+            // position, or Postgres may read one of them from its start every time.
+            let (count, page) = if walk {
+                (
+                    "SELECT count(*) FROM graph_marks WHERE root_id=$1 AND scan_id=$2",
+                    "SELECT o.* FROM graph_marks m JOIN content_objects o ON o.root_id=m.root_id AND o.digest=m.digest WHERE m.root_id=$1 AND m.scan_id=$2 AND m.digest>$3 AND o.digest>$3 ORDER BY m.digest LIMIT $4",
+                )
+            } else {
+                (
+                    "SELECT count(*) FROM content_objects o WHERE o.root_id=$1 AND $2='' AND EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=$1 AND c.digest=o.digest AND c.state='available')",
+                    "SELECT o.* FROM content_objects o WHERE o.root_id=$1 AND $2='' AND o.digest>$3 AND EXISTS(SELECT 1 FROM object_copies c WHERE c.root_id=$1 AND c.digest=o.digest AND c.digest>$3 AND c.state='available') ORDER BY o.digest LIMIT $4",
+                )
+            };
             // The job's own position, else the one the root's newest other scan
             // reached: digests are uniformly distributed, so continuing in digest
             // order samples as well as a random pick and covers every object in turn.
@@ -159,19 +180,15 @@ impl TransferEngine {
             let left = match claim.cursor.get("left").and_then(|v| v.as_u64()) {
                 Some(left) if same_scan => left,
                 _ => {
-                    let total: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM graph_marks WHERE root_id=$1 AND scan_id=$2",
-                    )
-                    .bind(&claim.fence.root)
-                    .bind(&scan)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    let percent = claim.percent.as_ref().map_or(100, |p| p.get());
+                    let total: i64 = sqlx::query_scalar(count)
+                        .bind(&claim.fence.root)
+                        .bind(&scan)
+                        .fetch_one(&mut *tx)
+                        .await?;
                     (total as u64 * percent).div_ceil(100)
                 }
             };
             let wanted = left.min(16);
-            let page = "SELECT o.* FROM graph_marks m JOIN content_objects o ON o.root_id=m.root_id AND o.digest=m.digest WHERE m.root_id=$1 AND m.scan_id=$2 AND m.digest>$3 ORDER BY m.digest LIMIT $4";
             let mut rows = sqlx::query(page)
                 .bind(&claim.fence.root)
                 .bind(&scan)
